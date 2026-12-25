@@ -2520,4 +2520,49 @@ async def main():
     core.bot.add_event_handler(on_logs, events.NewMessage(
         incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/logs?(?:\s+(on|off))?$"))
     core.bot.add_event_handler(cmd_work, events.NewMessage(
-        incoming=True
+        incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/work$"))
+    core.bot.add_event_handler(on_work, events.CallbackQuery(data=re.compile(rb"^wf:")))
+    core.bot.add_event_handler(on_backup, events.NewMessage(
+        incoming=True, func=lambda e: e.is_private and e.sender_id == core.OWNER_ID,
+        pattern=r"(?i)^/backup$"))
+    core.bot.add_event_handler(on_restore, events.NewMessage(
+        incoming=True, func=lambda e: e.is_private and e.sender_id == core.OWNER_ID,
+        pattern=r"(?i)^/restore$"))
+    core.bot.add_event_handler(on_cookies, events.NewMessage(
+        incoming=True, func=lambda e: e.is_private and e.sender_id == core.OWNER_ID and bool(e.file)))
+
+    # Main bot commands and interactive buttons.
+    command_pattern = re.compile(r"(?i)^/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s+([\s\S]+))?$")
+    core.bot.add_event_handler(on_command, events.NewMessage(incoming=True, pattern=command_pattern))
+    core.bot.add_event_handler(on_any_command, events.NewMessage(incoming=True))
+    core.bot.add_event_handler(on_help, events.CallbackQuery(data=re.compile(rb"^h:")))
+    core.bot.add_event_handler(on_settings, events.CallbackQuery(data=re.compile(rb"^s:")))
+    core.bot.add_event_handler(on_search_pick, events.CallbackQuery(data=re.compile(rb"^q:")))
+    core.bot.add_event_handler(on_player, events.CallbackQuery(data=re.compile(rb"^x:")))
+    core.bot.add_event_handler(on_playlist, events.CallbackQuery(data=re.compile(rb"^(?:plp|plx|pla|plv):")))
+
+    # Assistant user account: first run asks for OTP/password in the owner's bot DM.
+    core.user = TelegramClient(str(core.DATA / "assistant_tl"), core.API_ID, core.API_HASH,
+                               flood_sleep_threshold=60)
+    await core.user.start(phone=core.PHONE, code_callback=ask_code, password=ask_password)
+    core.calls = PyTgCalls(core.user)
+    await core.calls.start()
+
+    # Voice-chat lifecycle callbacks.
+    try:
+        core.calls.add_handler(on_stream_end, call_filters.stream_end)
+    except Exception as ex:
+        print("Stream-end handler registration:", repr(ex))
+    try:
+        core.calls.add_handler(on_call_closed, call_filters.chat_update)
+    except Exception as ex:
+        print("Call-update handler registration:", repr(ex))
+
+    load_work_state()
+    core.spawn(log_sender())
+    print("Xirus Music bot started successfully.")
+    await core.bot.run_until_disconnected()
+
+
+if __name__ == "__main__":
+    asyncio.run(guarded())
