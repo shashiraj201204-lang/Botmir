@@ -23,7 +23,7 @@ API_HASH = os.environ.get("API_HASH", "da15b7e593c026a62ef52746e24fa76f")
 PHONE = os.environ.get("PHONE", "+18302505892")  # assistant account
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9141868308:AAFJkWWzMCIlrw4V4PWz-hSutoRiOACcsfU")
 OWNER_ID = int(os.environ.get("OWNER_ID", "7692008537"))
-VIDEO_HEIGHT = 720  # 500 MB host: cap video at 360p
+VIDEO_HEIGHT = 360  # 500 MB host: cap video at 360p
 BRAND = "𝗫ɪʀᴜꜱ | 𝗠𝗿 𝗦ʜᴀꜱʜɪ"
 POSTER_BRAND = "Xirus | Mr Shashi"
 # =================================================================
