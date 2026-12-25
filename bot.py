@@ -10,6 +10,7 @@ BOT_TOKEN = "9141868308:AAFJkWWzMCIlrw4V4PWz-hSutoRiOACcsfU"   # badalna zaroori
 OWNER_ID = 7692008537
 BRAND = "𝗫ɪʀᴜꜱ | 𝗠𝗿 𝗦ʜᴀꜱʜɪ"
 POSTER_BRAND = "Xirus | Mr Shashi"
+VIDEO_HEIGHT = 360       # 700MB server ke liye 360; bada server ho to 480
 # =================================================================
 
 IDS = {
@@ -38,6 +39,8 @@ SLOTS = {"music": ["🎵", "🎶", "🎧", "🎤", "📀", "💿", "🔊"], "pau
 
 import asyncio
 import base64
+import ctypes
+import gc
 import importlib.util
 import json
 import os
@@ -53,6 +56,14 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
+
+# ---------- kam RAM (glibc) ----------
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")     # ffmpeg/deno ke liye
+try:
+    LIBC = ctypes.CDLL("libc.so.6")
+    LIBC.mallopt(-8, 2)                            # M_ARENA_MAX: threads kam RAM lein
+except (OSError, AttributeError):
+    LIBC = None
 
 # ---------- live logs (owner DM mein) ----------
 import logging
@@ -205,43 +216,45 @@ def _is_drm(err):
     return any(m in str(err).lower() for m in ("drm", "widevine", "protected content"))
 
 
-LAST_GOOD: dict = {}
+class Silent:
+    """yt-dlp ke apne ERROR/WARNING logs band; error hum khud sambhalte hain."""
+    def debug(self, *_):
+        pass
+
+    info = warning = error = debug
+
+
+def playable(e):
+    return bool(e and e.get("id") and e.get("live_status") not in ("is_live", "is_upcoming")
+                and (e.get("duration") or 0) <= MAX_DURATION)
 
 
 def fetch(query, video, stream=False):
+    """Stream na chale to file download, /work ke ON fallbacks se."""
+    h = VIDEO_HEIGHT
     opts = {
-        "quiet": True, "no_warnings": True, "noplaylist": True,
-        "format": "bv*[height<=480]+ba/b[height<=480]/b" if video else "ba[abr<=130]/ba/bestaudio/b",
+        "quiet": True, "no_warnings": True, "noplaylist": True, "logger": Silent(),
+        "format": f"bv*[height<={h}]+ba/b[height<={h}]/b" if video else "ba[abr<=130]/ba/bestaudio/b",
         "outtmpl": str(DOWNLOADS / ("%(id)s_v.%(ext)s" if video else "%(id)s_a.%(ext)s")),
         "concurrent_fragment_downloads": 2, "http_chunk_size": 4 * 1024 * 1024,
         "continuedl": False, "cachedir": str(DATA / "ytcache"), "retries": 2, "socket_timeout": 12,
     }
     if not LINK_RE.match(query):
         query = f"ytsearch1:{query}"
-    clients = lambda *c: {"extractor_args": {"youtube": {"player_client": list(c)}}}
-    attempts = [{"cookiefile": str(COOKIES)}] if COOKIES.exists() else []
-    attempts += [{}, clients("android_vr"), clients("web_safari"), clients("tv")]
-    attempts.sort(key=lambda a: repr(a) != LAST_GOOD.get(video))
-    last_error, drm_hits = None, 0
-    for n, extra in enumerate(attempts, 1):
+    youtube = query.startswith("ytsearch") or YT_ID.search(query)
+    order = [n for n in method_order(video) if n != 7] if youtube else []
+    last_error = None
+    for n in order or [None]:
         try:
-            result = extract(query, video, {**opts, **extra})
-            LAST_GOOD[video] = repr(extra)
-            return result
+            return extract(query, video, {**opts, **(method_opts(n) if n else {})})
         except Exception as e:
             if _is_drm(e):
-                drm_hits += 1
-            else:
-                print(f"Fetch attempt {n}/{len(attempts)} fail:", e)
+                raise ValueError("Ye content DRM-protected hai. Koi aur gaana try karo.")
             last_error = e
-    if drm_hits == len(attempts):
-        raise ValueError("Ye content DRM-protected hai. Koi aur gaana try karo.")
-    raise last_error or DownloadError("Stream nahi mil paya.")
+    raise last_error
 
 
 def extract(query, video, opts):
-    if opts.get("cookiefile"):       # har thread ko apni copy, asli file kharab nahi hogi
-        opts = {**opts, "cookiefile": io.StringIO(Path(opts["cookiefile"]).read_text(errors="replace"))}
     with YoutubeDL(opts) as ydl:
         info = ydl.extract_info(query, download=False)
         if "entries" in info:
@@ -259,12 +272,12 @@ def extract(query, video, opts):
 
 def _original_search(query):
     if not LINK_RE.match(query):
-        query = f"ytsearch1:{query}"
-    with YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
+        query = f"ytsearch5:{query}"
+    with YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "logger": Silent(),
                     "extract_flat": "in_playlist", "socket_timeout": 8}) as ydl:
         info = ydl.extract_info(query, download=False, process=query.startswith("ytsearch"))
     if "entries" in info:
-        entries = list(info["entries"])
+        entries = [e for e in info["entries"] if playable(e)]
         if not entries:
             raise ValueError("Kuch nahi mila.")
         info = entries[0]
@@ -892,15 +905,24 @@ async def download_file(query, video, folder):
         cmd += ["-f", "ba[ext=m4a]/ba/b", "-x", "--audio-format", "m4a"]
     if shutil.which("nice"):
         cmd = ["nice", "-n", "15", *cmd]
-    attempts = ([["--cookies", shutil.copy(COOKIES, folder / "cookies.tmp")]]
-                if COOKIES.exists() else [])
-    attempts.append([])
-    attempts += [["--extractor-args", f"youtube:player_client={c}"] for c in ("android_vr", "tv")]
+    attempts = []
+    for n in method_order(video):
+        if n == 7:
+            if not query.startswith("ytsearch1:"):
+                continue
+            attempts.append(([], "scsearch1:" + query.split(":", 1)[1]))
+        elif n == 2:
+            attempts.append((["--cookies", shutil.copy(COOKIES, folder / "cookies.tmp")], query))
+        elif n in CLIENTS:
+            attempts.append((["--extractor-args", f"youtube:player_client={CLIENTS[n]}"], query))
+        else:
+            attempts.append(([], query))
+    attempts = attempts or [([], query)]
     error = "Download nahi hua."
     deadline = asyncio.get_running_loop().time() + SEND_TIMEOUT
-    for extra in attempts:
+    for extra, target in attempts:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, *extra, "--", query, start_new_session=True,
+            *cmd, *extra, "--", target, start_new_session=True,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             Path(f"/proc/{proc.pid}/oom_score_adj").write_text("800")
@@ -1121,7 +1143,10 @@ def thumb_image(url):
 
 
 def make_base(track):
-    art = thumb_image(track["thumb"])
+    try:
+        art = thumb_image(track["thumb"])
+    except Exception:          # thumbnail na mile tab bhi card bane
+        art = Image.new("RGB", (480, 360), (60, 30, 90))
     bg = ImageOps.fit(art, (1280, 720)).filter(ImageFilter.GaussianBlur(30))
     img = Image.blend(bg, Image.new("RGB", bg.size, (8, 6, 18)), 0.62).convert("RGBA")
     glow = Image.new("RGBA", img.size, (0, 0, 0, 0))
@@ -1206,7 +1231,8 @@ async def play_media(chat_id, track):
     stream = core.MediaStream(
         track["path"],
         audio_parameters=core.AudioQuality.HIGH,
-        video_parameters=core.VideoQuality.SD_480p,
+        video_parameters=(core.VideoQuality.SD_360p if core.VIDEO_HEIGHT <= 360
+                          else core.VideoQuality.SD_480p),
         video_flags=(core.MediaStream.Flags.AUTO_DETECT if track["video"]
                      else core.MediaStream.Flags.IGNORE),
         ffmpeg_parameters=f"-ss {offset}" if offset else None, **extra)
@@ -1218,7 +1244,7 @@ async def play_media(chat_id, track):
 async def start_stream(chat_id, track):
     if track.get("remote") and time.time() > track.get("expires", 0):
         try:
-            fresh = await resolve(track["url"], track["video"])
+            fresh = await resolve(track["url"], track["video"], track["title"])
             for key in ("path", "audio", "headers", "expires"):
                 track[key] = fresh[key]
         except Exception as ex:
@@ -1243,7 +1269,8 @@ async def check_playing(chat_id, track):
     queue = core.queues.get(chat_id)
     if queue and queue[0] is track and chat_id not in core.paused:
         played = await position(chat_id, track) - track.get("offset", 0)
-        print(f"CHECK: 8s baad stream {played}s chala")
+        if played < 3:
+            print(f"CHECK: stream atka hua lag raha hai ({played}s)")
 
 
 async def unmute_assistant(chat_id):
@@ -1371,7 +1398,7 @@ async def autoplay_track(chat_id, last):
              and (e.get("duration") or 0) <= core.MAX_DURATION]
     for start in range(0, min(len(picks), 6), 2):          # do-do ek saath
         results = await asyncio.gather(*[
-            resolve(f"https://www.youtube.com/watch?v={e['id']}", False)
+            resolve(f"https://www.youtube.com/watch?v={e['id']}", False, e["title"])
             for e in picks[start:start + 2]], return_exceptions=True)
         good = [r for r in results if isinstance(r, dict)]
         if good:
@@ -1557,13 +1584,13 @@ def draw_caps(d, x, y, text, size, fill, weight="Bold"):
 
 def search_thumb(video_id):
     try:
-        return thumb_image(f"https://i.ytimg.com/vi/{video_id}/hq720.jpg")
+        return thumb_image(f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
     except Exception:
         return thumb_image(f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
 
 
 def collage(entries):
-    w, h, gap = 620, 349, 14                      # har thumbnail same 16:9 size
+    w, h, gap = 480, 270, 12                      # har thumbnail same 16:9 size
     rows = (len(entries) + 1) // 2
     sheet = Image.new("RGB", (w * 2 + gap * 3, rows * (h + gap) + gap), (12, 10, 22))
     colors = [(255, 20, 147), (80, 160, 255), (0, 200, 140), (150, 80, 255), (255, 150, 40)]
@@ -1573,7 +1600,7 @@ def collage(entries):
         except Exception:
             return None
 
-    with ThreadPoolExecutor(10) as workers:
+    with ThreadPoolExecutor(5) as workers:
         thumbs = list(workers.map(grab, entries))
     for i, e in enumerate(entries):
         try:
@@ -1581,18 +1608,18 @@ def collage(entries):
         except Exception:
             tile = Image.new("RGBA", (w, h), (40, 36, 60, 255))
         shade = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        ImageDraw.Draw(shade).rectangle((0, h - 70, w, h), fill=(0, 0, 0, 185))
+        ImageDraw.Draw(shade).rectangle((0, h - 56, w, h), fill=(0, 0, 0, 185))
         tile = Image.alpha_composite(tile, shade)
         d = ImageDraw.Draw(tile)
-        d.ellipse((14, 14, 94, 94), fill=colors[i % 5], outline="white", width=4)
-        d.text((54, 54), str(i + 1), font=font(40), fill="white", anchor="mm")
+        d.ellipse((10, 10, 70, 70), fill=colors[i % 5], outline="white", width=3)
+        d.text((40, 40), str(i + 1), font=font(30), fill="white", anchor="mm")
         title = e["title"]
-        draw_caps(d, 18, h - 24, title[:30] + ("..." if len(title) > 30 else ""), 30, "white")
+        draw_caps(d, 14, h - 20, title[:30] + ("..." if len(title) > 30 else ""), 24, "white")
         mask = Image.new("L", (w, h), 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), 24, fill=255)
         sheet.paste(tile, (gap + (i % 2) * (w + gap), gap + (i // 2) * (h + gap)), mask)
     out = io.BytesIO()
-    sheet.save(out, "JPEG", quality=92)
+    sheet.save(out, "JPEG", quality=88)
     out.seek(0)
     out.name = "search.jpg"
     return out
@@ -1603,10 +1630,11 @@ async def cmd_search(event, query):
         return await event.reply("Aise likho: /search ishq")
     status = await event.reply("Search ho raha hai...")
     try:
-        entries = await asyncio.to_thread(flat, f"ytsearch10:{query}", 10)
+        found = await asyncio.to_thread(flat, f"ytsearch14:{query}", 14)
+        entries = [e for e in found if core.playable(e)][:10]     # live / 60 min+ hata diye
         if not entries:
             raise ValueError("Kuch nahi mila.")
-        core.spawn(prefetch(entries))
+        start_prefetch(entries)
         photo = await asyncio.to_thread(collage, entries)
         token = secrets.token_hex(4)
         searches[token] = (event.sender_id, entries, time.time())
@@ -1946,6 +1974,7 @@ async def on_search_pick(event):
     if event.sender_id != owner or banned(event) or not await can_play(event):
         return await event.answer("Ye aapke liye nahi hai.", alert=True)
     searches.pop(token, None)
+    stop_prefetch()
     await event.answer("Loading...")
     await event.delete()
     status = await event.respond("Loading...")
@@ -2062,7 +2091,7 @@ async def log_sender():
 
 
 DATA_FILES = ("settings.json", "stats.json", "playlists.json", "admins.json", "theme.json",
-              "assistant_tl.session", "bot_tl.session")
+              "assistant_tl.session", "bot_tl.session", "fallback.json")
 
 
 async def on_backup(event):
@@ -2101,6 +2130,7 @@ async def on_restore(event):
                     save(core.DATA / name, new)
                 added.append(name)
         core.load_theme()
+        FB.update(load(FALLBACK_FILE))
         await event.reply("Data add ho gaya: " + ", ".join(added) +
                           "\nLogin session restart ke baad lagega.")
     except Exception as ex:
@@ -2114,9 +2144,10 @@ async def on_cookies(event):
     if len(data) > 1024 * 1024 or b"youtube.com" not in data:
         return await event.reply("Ye YouTube ki cookies.txt nahi lag rahi.")
     core.COOKIES.write_bytes(data)
-    core.LAST_GOOD.clear()
     resolved.clear()
-    GOOD_CLIENT.clear()
+    cooldown.clear()
+    FB["best"] = None
+    told.clear()
     await event.delete()
     await core.bot.send_message(event.chat_id, "Cookies save ho gayi. Ab gaana try karo.")
 
@@ -2151,6 +2182,8 @@ async def main():
     if not (core.shutil.which("ffmpeg") and core.shutil.which("ffprobe")):
         import static_ffmpeg
         static_ffmpeg.add_paths()
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(4))
+    core.spawn(trim_memory())
     core.DATA.mkdir(exist_ok=True)
     for pending in (core.DATA / "restore").glob("*.session"):
         pending.replace(core.DATA / pending.name)
@@ -2167,6 +2200,9 @@ async def main():
     core.bot.add_event_handler(on_logs, events.NewMessage(
         incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/logs?(?:\s+(on|off))?$"))
     core.spawn(log_sender())
+    core.bot.add_event_handler(cmd_work, events.NewMessage(
+        incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/work(?:@\w+)?$"))
+    core.bot.add_event_handler(on_work, events.CallbackQuery(pattern=rb"^w:"))
     core.bot.add_event_handler(on_backup, events.NewMessage(
         incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/backup$"))
     core.bot.add_event_handler(on_restore, events.NewMessage(
@@ -2217,38 +2253,115 @@ async def main():
     await core.bot.run_until_disconnected()
 
 
-# ================= FAST ENGINE =================
-PREFETCH = 3          # /search ke itne results pehle se taiyaar (0 = band)
-SC_FALLBACK = True    # YouTube block kare to SoundCloud se bajao
-HEDGE_DELAY = 2.5     # itne sec mein jawab na aaye to doosra tareeka saath mein
+# ================= FAST ENGINE + 7 FALLBACK =================
+PREFETCH = 2          # /search ke itne results pehle se taiyaar (0 = band)
+HEDGE_DELAY = 2.5     # itne sec mein jawab na aaye to doosra fallback saath mein
+RAM_SOFT_LIMIT = 520  # MB; isse upar parallel aur prefetch band
+COOLDOWN = 600        # block hua fallback itne sec aakhri mein jayega
 YT_ID = re.compile(r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:\S*&)?v=|shorts/|live/|embed/))([\w-]{11})")
-YTDL_POOL = ThreadPoolExecutor(8, thread_name_prefix="ytdl")
+METHODS = {1: "Normal", 2: "Cookies", 3: "Android VR", 4: "Web Safari",
+           5: "TV Simply", 6: "Web Embedded", 7: "SoundCloud"}
+CLIENTS = {3: "android_vr", 4: "web_safari", 5: "tv_simply", 6: "web_embedded"}
+BLOCK_SIGNS = ("not a bot", "http error 403", "http error 429", "too many requests")
+FALLBACK_FILE = core.DATA / "fallback.json"
+FB = {"off": [], "best": None, **load(FALLBACK_FILE)}
+YTDL_POOL = ThreadPoolExecutor(3, thread_name_prefix="ytdl")      # RAM ki hadd
+SEARCH_POOL = ThreadPoolExecutor(2, thread_name_prefix="search")  # search kabhi na atke
 resolved: OrderedDict = OrderedDict()
 inflight: dict = {}
-GOOD_CLIENT: dict = {}
+cooldown: dict = {}
+told: dict = {}
+ydl_local = core.threading.local()
+prefetching = None
 
 
-def in_pool(fn, *args):
-    future = asyncio.get_running_loop().run_in_executor(YTDL_POOL, fn, *args)
+class Rejected(ValueError):
+    """Live / bahut lamba: doosra fallback try karne ka fayda nahi."""
+
+
+def in_pool(fn, *args, pool=None):
+    future = asyncio.get_running_loop().run_in_executor(pool or YTDL_POOL, fn, *args)
     future.add_done_callback(lambda f: f.cancelled() or f.exception())
     return future
 
 
-def extract_stream(url, video, extra):
-    """Sirf stream link nikalo, download nahi."""
-    fmt = ("bv*[height<=480][vcodec^=avc1][protocol=https]+ba[protocol=https]/b[height<=480]/b" if video
+def ram_mb():
+    """Bot + ffmpeg/deno jaise child process ki RAM (approx, Linux)."""
+    try:
+        procs = {}
+        for folder in Path("/proc").iterdir():
+            if not folder.name.isdigit():
+                continue
+            try:
+                status = (folder / "status").read_text()
+            except OSError:
+                continue
+            parent = re.search(r"PPid:\s+(\d+)", status)
+            used = re.search(r"VmRSS:\s+(\d+)", status)
+            procs[int(folder.name)] = (int(parent[1]) if parent else 0, int(used[1]) if used else 0)
+        family, total = [core.os.getpid()], 0
+        while family:
+            pid = family.pop()
+            total += procs.get(pid, (0, 0))[1]
+            family += [child for child, (parent, _) in procs.items() if parent == pid]
+        return total // 1024
+    except OSError:
+        return 0
+
+
+async def trim_memory():
+    while True:
+        await asyncio.sleep(60)
+        core.gc.collect()
+        if core.LIBC:
+            core.LIBC.malloc_trim(0)
+
+
+def method_order(video=False):
+    """Pehle chalne wala, phir baaki ON wale; block hue sabse aakhri."""
+    now = time.time()
+    on = [n for n in METHODS if n not in FB["off"]
+          and not (n == 2 and not core.COOKIES.exists()) and not (n == 7 and video)]
+    return sorted(on, key=lambda n: (cooldown.get(n, 0) > now, n == 7, n != FB["best"], n != 2, n))
+
+
+def method_opts(n):
+    args = {"skip": ["translated_subs"]}
+    if n in CLIENTS:
+        args["player_client"] = [CLIENTS[n]]
+    opts = {"extractor_args": {"youtube": args}}
+    if n == 2:          # memory copy: asli cookies.txt kharab nahi hogi
+        opts["cookiefile"] = io.StringIO(core.COOKIES.read_text(errors="replace"))
+    return opts
+
+
+def ydl_for(n, video):
+    """Har thread apna YoutubeDL dobara use kare: tez, aur baar baar setup nahi."""
+    stamp = core.COOKIES.stat().st_mtime if n == 2 else 0
+    cache = ydl_local.__dict__.setdefault("cache", {})
+    hit = cache.get((n, video))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    h = core.VIDEO_HEIGHT
+    fmt = (f"bv*[height<={h}][vcodec^=avc1][protocol=https]+ba[protocol=https]/b[height<={h}]/b" if video
            else "ba[abr<=160][protocol=https]/ba[protocol=https]/ba/b[height<=360]/b")
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt,
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt, "logger": core.Silent(),
             "cachedir": str(core.DATA / "ytcache"), "socket_timeout": 8, "retries": 1}
-    with YoutubeDL({**opts, **extra}) as ydl:
-        info = ydl.extract_info(url, download=False)
+    ydl = YoutubeDL({**opts, **(method_opts(n) if n else {})})
+    cache[(n, video)] = (stamp, ydl)
+    return ydl
+
+
+def extract_stream(url, video, n=None):
+    """Sirf stream link nikalo, download nahi."""
+    info = ydl_for(n, video).extract_info(url, download=False)
     if "entries" in info:
         entries = list(info["entries"])
         if not entries:
-            raise ValueError("Kuch nahi mila.")
+            raise DownloadError("Kuch nahi mila.")
         info = entries[0]
     if info.get("is_live") or (info.get("duration") or 0) > core.MAX_DURATION:
-        raise ValueError("Live ya 60 minute se lamba gaana allowed nahi.")
+        raise Rejected("Live ya 60 minute se lamba gaana allowed nahi.")
     parts = info.get("requested_formats") or [info]
     main = next((p for p in parts if p.get("vcodec") not in (None, "none")), parts[0]) if video else parts[0]
     sound = next((p for p in parts if p is not main), None) if video else None
@@ -2265,89 +2378,21 @@ def extract_stream(url, video, extra):
                       else info.get("thumbnail") or "")}
 
 
-def client_options():
-    client = lambda name: {"extractor_args": {"youtube": {"player_client": [name]}}}
-    options = []
-    try:
-        text = core.COOKIES.read_text(errors="replace")
-        options.append(("cookies", lambda: {"cookiefile": io.StringIO(text)}))
-    except OSError:
-        pass
-    options += [("default", dict), ("android_vr", lambda: client("android_vr")),
-                ("web_safari", lambda: client("web_safari"))]
-    return options
-
-
-async def hedged(url, video):
-    """Pehla tareeka slow ya fail ho to agla parallel mein; jo pehle aaye wahi."""
-    waiting = sorted(client_options(), key=lambda o: o[0] != GOOD_CLIENT.get(video))
-    running, last = {}, DownloadError("Stream link time par nahi mila.")
-    deadline = time.monotonic() + 25
-    while waiting or running:
-        if waiting:
-            name, make = waiting.pop(0)
-            running[in_pool(extract_stream, url, video, make())] = name
-        limit = HEDGE_DELAY if waiting else max(0, deadline - time.monotonic())
-        done, _ = await asyncio.wait(running, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
-        if not done and not waiting:
-            break
-        for future in done:
-            name = running.pop(future)
-            error = future.exception()
-            if error is None:
-                GOOD_CLIENT[video] = name
-                return future.result()
-            if isinstance(error, ValueError):
-                raise error
-            print(f"Fetch {name} fail:", str(error)[:120])
-            last = error
-    raise last
-
-
-async def resolve(url, video):
-    """Cache + ek gaane ka kaam ek hi baar."""
-    key = (url, video)
-    hit = resolved.get(key)
-    if hit and time.time() < hit["expires"]:
-        return dict(hit)
-    task = inflight.get(key)
-    if not task:
-        task = inflight[key] = asyncio.create_task(hedged(url, video))
-        task.add_done_callback(lambda t: (inflight.pop(key, None), t.cancelled() or t.exception()))
-    info = await asyncio.shield(task)
-    resolved[key] = info
-    while len(resolved) > 200:
-        resolved.popitem(last=False)
-    return dict(info)
-
-
-async def prefetch(entries):
-    gate = asyncio.Semaphore(2)
-
-    async def one(entry):
-        async with gate:
-            try:
-                await resolve(f"https://www.youtube.com/watch?v={entry['id']}", False)
-            except Exception as ex:
-                print("Prefetch:", str(ex)[:120])
-
-    await asyncio.gather(*map(one, entries[:PREFETCH]))
-
-
 def sc_track(title):
     title = re.sub(r"\(.*?\)|\[.*?\]", " ", title.split("|")[0])
     title = re.sub(r"(?i)\b(official|lyrical|lyrics?|video|audio|full song|hd|4k)\b", " ", title)
-    with YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 8}) as ydl:
+    with YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 8,
+                    "logger": core.Silent()}) as ydl:
         found = ydl.extract_info(f"scsearch5:{' '.join(title.split())}", download=False)
     for entry in list(found.get("entries") or [])[:5]:
         try:
-            track = extract_stream(entry["url"], False, {})
+            track = extract_stream(entry["url"], False)
             if track["duration"] > 45:          # 30 sec preview nahi chahiye
                 track["title"] += " (SoundCloud)"
                 return track
-        except Exception as ex:
-            print("SoundCloud:", str(ex)[:120])
-    raise ValueError("Kuch nahi mila.")
+        except Exception:
+            pass
+    raise DownloadError("SoundCloud par bhi nahi mila.")
 
 
 def youtube_title(url):
@@ -2355,56 +2400,127 @@ def youtube_title(url):
     return json.loads(urllib.request.urlopen(api, timeout=4).read())["title"]
 
 
-async def find_meta(query):
-    if match := YT_ID.search(query):    # link hai to search ki zaroorat nahi
-        return {"id": match[1], "title": "", "url": f"https://www.youtube.com/watch?v={match[1]}"}
-    if core.LINK_RE.match(query):
-        return {"id": query, "title": "", "url": query}
-    meta = await in_pool(core.search, query)
-    meta["url"] = f"https://www.youtube.com/watch?v={meta['id']}"
-    return meta
-
-
-async def load_track(query, meta, video, duplicate=None):
-    """Gaana dhoondo aur stream link lao. None = queue mein pehle se hai."""
+def run_method(n, url, video, title):
+    """Thread mein ek fallback chalao."""
     try:
-        meta = meta or await find_meta(query)
-        if duplicate and meta["title"] and duplicate(meta["title"]):
-            return None
-        return await resolve(meta["url"], video)
-    except ValueError:
+        track = sc_track(title or youtube_title(url)) if n == 7 else extract_stream(url, video, n)
+    except Rejected:
         raise
     except Exception as ex:
-        if video or not SC_FALLBACK:
-            raise
-        try:
-            if meta and meta["title"]:
-                title = meta["title"]
-            elif core.LINK_RE.match(query):
-                title = await in_pool(youtube_title, query)
-            else:
-                title = query
-            print("YouTube fail, SoundCloud try:", title[:60])
-            return await in_pool(sc_track, title)
-        except Exception as ex2:
-            print("SoundCloud fallback:", ex2)
-            raise ex
+        if any(sign in str(ex).lower() for sign in BLOCK_SIGNS):
+            cooldown[n] = time.time() + COOLDOWN
+        raise
+    cooldown.pop(n, None)
+    return track
 
 
-async def to_file(track):
-    """Streaming fail ho to file download karo."""
-    async with core.download_slots:
-        saved = await in_pool(core.fetch, track["url"], track["video"])
-    track.update(path=saved["path"], remote=False, audio=None, headers=None)
-
-
-# purane functions ko naye se badlo
-for fn in (start_stream, send_card, play_next, leave, queue_track, cmd_queue,
-           make_base, make_thumb):
-    setattr(core, fn.__name__, fn)
-
-if __name__ == "__main__":
+async def tell_owner(key, text, gap=600):
+    if time.monotonic() - told.get(key, -gap) < gap:
+        return
+    told[key] = time.monotonic()
     try:
-        asyncio.run(guarded())
-    except KeyboardInterrupt:
-        pass
+        await core.bot.send_message(core.OWNER_ID, text)
+    except Exception as ex:
+        print("Owner DM:", ex)
+
+
+def on_success(n, seconds):
+    best = FB["best"]
+    print(f"FETCH: fallback {n} ({METHODS[n]}) OK {seconds:.1f}s")
+    if n == 7:
+        core.spawn(tell_owner(n, "Fallback 7 (SoundCloud) working. YouTube abhi fail hai."))
+    elif n != best and (best is None or best in FB["off"] or cooldown.get(best, 0) > time.time()):
+        FB["best"] = n          # purana fail hua tabhi badlo
+        save(FALLBACK_FILE, FB)
+        core.spawn(tell_owner(n, f"Fallback {n} ({METHODS[n]}) working. Ab isi ko pehle use karunga.", 60))
+
+
+async def race(url, video, title):
+    """Chalne wala fallback pehle; slow/fail ho to agla parallel mein."""
+    if not YT_ID.search(url):
+        return await in_pool(extract_stream, url, video)
+    waiting = method_order(video)
+    if not waiting:
+        raise ValueError("Koi fallback ON nahi hai. Owner /work check kare.")
+    running, last = {}, DownloadError("Stream link time par nahi mila.")
+    begin = time.monotonic()
+    deadline = begin + 30
+
+    def launch():
+        n = waiting.pop(0)
+        running[in_pool(run_method, n, url, video, title)] = n
+
+    launch()
+    if FB["best"] is None and waiting and ram_mb() < RAM_SOFT_LIMIT:
+        launch()                # abhi pata nahi kaun chalta hai: do saath
+    try:
+        while running and time.monotonic() < deadline:
+            left = max(0, deadline - time.monotonic())
+            done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED,
+                                         timeout=min(HEDGE_DELAY, left) if waiting else left)
+            if not done:
+                if waiting and len(running) < 2 and ram_mb() < RAM_SOFT_LIMIT:
+                    launch()
+                continue
+            for future in done:
+                n = running.pop(future)
+                error = future.exception()
+                if error is None:
+                    on_success(n, time.monotonic() - begin)
+                    return future.result()
+                if isinstance(error, Rejected):
+                    raise error
+                last = error
+                if n == 2 and "not a bot" in str(error).lower():
+                    core.spawn(tell_owner("cookies", "Cookies se bhi YouTube block hai. Nayi cookies.txt "
+                                                     "is DM mein bhejo.", 3600))
+                if waiting:
+                    launch()
+        print("FETCH: saare ON fallback fail:", str(last)[:200])
+        raise last
+    finally:
+        for future in running:
+            future.cancel()
+
+
+async def resolve(url, video, title=""):
+    """Cache + ek gaane ka kaam ek hi baar."""
+    key = (url, video)
+    hit = resolved.get(key)
+    if hit and time.time() < hit["expires"]:
+        return dict(hit)
+    task = inflight.get(key)
+    if not task:
+        task = inflight[key] = asyncio.create_task(race(url, video, title))
+        task.add_done_callback(lambda t: (inflight.pop(key, None), t.cancelled() or t.exception()))
+    info = await asyncio.shield(task)
+    resolved[key] = info
+    while len(resolved) > 60:
+        resolved.popitem(last=False)
+    return dict(info)
+
+
+async def prefetch(entries):
+    for entry in entries[:PREFETCH]:          # ek ek karke
+        if ram_mb() >= RAM_SOFT_LIMIT:
+            return
+        try:
+            await resolve(f"https://www.youtube.com/watch?v={entry['id']}", False, entry["title"])
+        except Exception:
+            pass
+
+
+def stop_prefetch():
+    if prefetching:
+        prefetching.cancel()
+
+
+def start_prefetch(entries):
+    global prefetching
+    stop_prefetch()
+    prefetching = core.spawn(prefetch(entries))
+
+
+async def find_meta(query):
+    if match := YT_ID.search(query):    # link hai to search ki zaroorat nahi
+        return {"id": match[1], "title": "", "url": f"h
