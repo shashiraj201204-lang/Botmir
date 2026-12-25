@@ -27,6 +27,7 @@ VIDEO_HEIGHT = 720  # 500 MB host: cap video at 360p
 BRAND = "𝗫ɪʀᴜꜱ | 𝗠𝗿 𝗦ʜᴀꜱʜɪ"
 POSTER_BRAND = "Xirus | Mr Shashi"
 # =================================================================
+
 IDS = {
     "🎵": 6091127317881428561, "🎶": 4958562566688211974, "🎧": 5411371652921435502,
     "🎤": 4956441587283395517, "📀": 5462956611033117422, "💿": 4981177188704323426,
@@ -109,6 +110,25 @@ if missing:
     os.execv(sys.executable, [sys.executable, *sys.argv])
 # venv activate na ho tab bhi deno mile (YouTube ke liye zaroori)
 os.environ["PATH"] += os.pathsep + os.path.join(site.USER_BASE, "bin") + os.pathsep + os.path.dirname(sys.executable)
+
+
+def _update_telethon():
+    """Update stale Telegram TL schema; old Telethon can crash on new constructors."""
+    try:
+        from importlib.metadata import version
+        current = tuple(int(part) for part in re.findall(r"\d+", version("Telethon"))[:3])
+        if current >= (1, 46, 0):
+            return
+        flag = [] if sys.prefix != sys.base_prefix else ["--user"]
+        result = subprocess.call([sys.executable, "-m", "pip", "install", "-U",
+                                  "--no-cache-dir", *flag, "Telethon>=1.46.0"])
+        if result:
+            print("Telethon update failed; install Telethon>=1.46.0 in the deployment environment.")
+    except Exception as ex:
+        print("Telethon version check/update:", ex)
+
+
+_update_telethon()
 
 
 def _update_ytdlp():
@@ -989,25 +1009,34 @@ async def on_stream_end(_, update):
             await play_next(chat_id)
 
 
+recovering_chats: set = set()
+
+
 async def _recover_group(chat_id):
     global active_chat
-    await asyncio.sleep(2)
-    for attempt in range(2):
-        if active_chat != chat_id or not queues.get(chat_id):
-            return
-        try:
-            await ensure_assistant(chat_id)
-            await start_stream(chat_id, queues[chat_id][0])
-            await send_card(chat_id, queues[chat_id][0])
-            return
-        except Exception as exc:
-            print("Auto recovery:", exc)
-            await asyncio.sleep(3)
-    if active_chat == chat_id:
-        active_chat = None
-        if chat_id not in waiting_groups:
-            waiting_groups.append(chat_id)
-        await _schedule_next_group()
+    if chat_id in recovering_chats:
+        return
+    recovering_chats.add(chat_id)
+    try:
+        await asyncio.sleep(2)
+        for attempt in range(2):
+            if active_chat != chat_id or not queues.get(chat_id):
+                return
+            try:
+                await ensure_assistant(chat_id)
+                await start_stream(chat_id, queues[chat_id][0])
+                await send_card(chat_id, queues[chat_id][0])
+                return
+            except Exception as exc:
+                print("Auto recovery:", exc)
+                await asyncio.sleep(3)
+        if active_chat == chat_id:
+            active_chat = None
+            if chat_id not in waiting_groups:
+                waiting_groups.append(chat_id)
+            await _schedule_next_group()
+    finally:
+        recovering_chats.discard(chat_id)
 
 
 async def on_call_closed(_, update):
@@ -1015,7 +1044,7 @@ async def on_call_closed(_, update):
     if chat_id in intentional_leaves:
         intentional_leaves.discard(chat_id)
         return
-    if active_chat == chat_id:
+    if active_chat == chat_id and chat_id not in recovering_chats:
         stop_progress(chat_id)
         spawn(_recover_group(chat_id))
 
@@ -1333,6 +1362,12 @@ async def progress(chat_id, track, message):
         except errors.MessageNotModifiedError:
             pass
         except Exception as ex:
+            error_text = str(ex).lower()
+            if "message id is invalid" in error_text or "message to edit not found" in error_text:
+                if cards.get(chat_id) is message:
+                    cards.pop(chat_id, None)
+                print("Progress card is gone; stopping its updater.")
+                return
             print("Progress:", ex)
 
 
