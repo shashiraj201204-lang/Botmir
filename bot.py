@@ -136,7 +136,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 BASE = Path(__file__).resolve().parent
-DATA = BASE / "data"
+DATA = BASE / ""
 DOWNLOADS = BASE / "downloads"
 COOKIES = BASE / "cookies.txt"
 PLAYLIST_FILE = DATA / "playlists.json"
