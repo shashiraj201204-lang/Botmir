@@ -2,6 +2,21 @@
 Xirus Telegram VC Music Bot (all in one)
 Run: python all.py
 """
+import asyncio
+import base64
+import importlib.util
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import signal
+import site
+import subprocess
+import sys
+import threading
+import time
 # ===================== CONFIG: sirf ye bharo =====================
 API_ID = int(os.environ.get("API_ID", "32185221"))
 API_HASH = os.environ.get("API_HASH", "da15b7e593c026a62ef52746e24fa76f")
@@ -36,21 +51,7 @@ SLOTS = {"music": ["🎵", "🎶", "🎧", "🎤", "📀", "💿", "🔊"], "pau
          "search": ["🔎", "🔍"], "ok": ["✅", "✔️", "☑️"], "bad": ["❌", "🚫", "⚠️"],
          "add": ["➕"], "admin": ["⚙️", "🛠", "🤖"]}
 
-import asyncio
-import base64
-import importlib.util
-import json
-import os
-import random
-import re
-import shlex
-import shutil
-import signal
-import site
-import subprocess
-import sys
-import threading
-import time
+
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 from collections import OrderedDict
 from pathlib import Path
