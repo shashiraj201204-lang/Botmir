@@ -23,7 +23,7 @@ API_HASH = os.environ.get("API_HASH", "da15b7e593c026a62ef52746e24fa76f")
 PHONE = os.environ.get("PHONE", "+18302505892")  # assistant account
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9141868308:AAFJkWWzMCIlrw4V4PWz-hSutoRiOACcsfU")
 OWNER_ID = int(os.environ.get("OWNER_ID", "7692008537"))
-VIDEO_HEIGHT = 360  # 500 MB host: cap video at 360p
+VIDEO_HEIGHT = 720  # 500 MB host: cap video at 360p
 BRAND = "𝗫ɪʀᴜꜱ | 𝗠𝗿 𝗦ʜᴀꜱʜɪ"
 POSTER_BRAND = "Xirus | Mr Shashi"
 # =================================================================
@@ -897,15 +897,13 @@ async def download_file(query, video, folder):
     if not LINK_RE.match(query):
         query = f"ytsearch1:{query}"
     busy = active_chat is not None
-    height = 480 if busy else 720
+    height = 480
     cmd = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-cache-dir",
            "--quiet", "--no-warnings", "--socket-timeout", "20", "--retries", "3",
-           "--concurrent-fragments", "1", "--max-filesize", "200M",
+           "--concurrent-fragments", "4", "--max-filesize", "200M",
            "--match-filter", f"!is_live & duration<=?{MAX_SEND_SECONDS}",
            "-o", str(folder / "%(id)s.%(ext)s"), "--no-simulate",
            "--print", "after_move:%(.{title,duration,width,height,uploader,filepath})j"]
-    if busy:
-        cmd += ["--limit-rate", "2M"]
     if video:
         cmd += ["-f", f"bv*[height<=?{height}][vcodec^=avc1]+ba[ext=m4a]/"
                       f"b[height<=?{height}][ext=mp4]/b[height<=?{height}]",
@@ -1237,7 +1235,7 @@ async def play_media(chat_id, track):
     stream = core.MediaStream(
         track["path"],
         audio_parameters=core.AudioQuality.HIGH,
-        video_parameters=(core.VideoQuality.SD_360p if core.VIDEO_HEIGHT <= 360 else core.VideoQuality.SD_480p),
+        video_parameters=core.VideoQuality.SD_480p,
         video_flags=(core.MediaStream.Flags.AUTO_DETECT if track["video"]
                      else core.MediaStream.Flags.IGNORE),
         ffmpeg_parameters=f"-ss {offset}" if offset else None, **extra)
@@ -2389,8 +2387,11 @@ def in_pool(fn, *args):
 
 def extract_stream(url, video, extra):
     """Sirf stream link nikalo, download nahi."""
-    fmt = (f"bv*[height<={core.VIDEO_HEIGHT}][vcodec^=avc1][protocol=https]+ba[protocol=https]/b[height<={core.VIDEO_HEIGHT}]/b" if video
-           else "ba[abr<=160][protocol=https]/ba[protocol=https]/ba/b[height<=360]/b")
+    fmt = (f"bv*[height<={core.VIDEO_HEIGHT}][fps<=30][vcodec^=avc1][protocol=https]+"
+               f"ba[protocol=https]/b[height<={core.VIDEO_HEIGHT}][fps<=30][protocol=https]/"
+               f"b[height<={core.VIDEO_HEIGHT}][protocol=https]/b[height<={core.VIDEO_HEIGHT}]"
+               if video else
+               "ba[abr<=160][protocol=https]/ba[protocol=https]/ba/b[height<=360]/b")
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt,
             "cachedir": str(core.DATA / "ytcache"), "socket_timeout": 8, "retries": 1}
     with YoutubeDL({**opts, **extra}) as ydl:
