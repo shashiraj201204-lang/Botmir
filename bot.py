@@ -55,7 +55,7 @@ from collections import OrderedDict
 from pathlib import Path
 import logging
 LOG_LOCK = threading.Lock()
-LOG = {"pending": "", "all": "", "on": True}
+LOG = {"pending": "", "all": "", "on": False}   # playback halka; /logs on se chalu
 def redact(text):
  text = re.sub(r"\x1b\[[0-9;]*m", "", text)
  for secret in (BOT_TOKEN, API_HASH, PHONE, PHONE.lstrip("+")):
@@ -139,7 +139,7 @@ PLAYLIST_FILE = DATA / "playlists.json"
 ADMINS_FILE = DATA / "admins.json"
 MAX_DURATION = 60 * 60
 MAX_QUEUE = 20
-PROGRESS_INTERVAL = 60
+PROGRESS_INTERVAL = 10
 SEARCH_CACHE_TTL = 900
 SEARCH_CACHE_MAX = 100
 CACHE_MAX_AGE = 6 * 60 * 60
@@ -1012,7 +1012,7 @@ def make_thumb(track, elapsed=0):
  d.text((590, 540), core.clock(elapsed), font=small, fill="white")
  d.text((1170, 540), core.clock(total), font=small, fill="white", anchor="ra")
  out = io.BytesIO()
- img.save(out, "JPEG", quality=85)
+ img.reduce(2).save(out, "JPEG", quality=82)   # 640x360: halka, jaldi upload
  out.seek(0)
  out.name = "card.jpg"
  return out
@@ -1071,6 +1071,34 @@ async def ensure_mtproto_connected():
    await core.user.connect()
   if not await core.user.is_user_authorized():
    raise RuntimeError("Assistant session authorize nahi hai. Dobara login karo.")
+async def ensure_local(track):
+ """Gaana pehle poora download, phir local file se bajao: network atakne ka asar nahi."""
+ if not track.get("remote"):
+  return
+ core.DOWNLOADS.mkdir(parents=True, exist_ok=True)
+ per_minute = 8 if track.get("video") else 2   # MB, andaza
+ need = (100 + per_minute * track.get("duration", 0) / 60) * 1024 * 1024
+ if shutil.disk_usage(core.DOWNLOADS).free < need:
+  raise OSError("disk mein jagah kam hai")
+ task = track.get("download")
+ if not task:        # ek track ka download ek hi baar
+  task = track["download"] = core.spawn(to_file(track))
+ try:
+  await asyncio.wait_for(asyncio.shield(task), 180)
+ finally:
+  if task.done():
+   track.pop("download", None)
+
+
+async def prefetch_next(track):
+ try:
+  await ensure_local(track)
+ except Exception as ex:
+  print("Next download:", repr(ex)[:180])
+ if not any(t is track for q in core.queues.values() for t in q):
+  core.cleanup([track])     # beech mein hata diya gaya
+
+
 async def start_stream(chat_id, track):
  """Direct stream -> reconnect/retry -> local download -> local playback."""
  if track.get("remote") and time.time() > track.get("expires", 0):
@@ -1080,15 +1108,12 @@ async def start_stream(chat_id, track):
     track[key] = fresh.get(key)
   except Exception as ex:
    print("Link refresh fail; existing URL try hoga:", str(ex)[:180])
- if (track.get("remote") and track.get("video")
-   and 0 < track.get("duration", 0) <= core.LOCAL_VIDEO_MAX):
+ if track.get("remote"):
   try:
-   core.DOWNLOADS.mkdir(parents=True, exist_ok=True)
-   if shutil.disk_usage(core.DOWNLOADS).free < 300 * 1024 * 1024:
-    raise OSError("disk mein jagah kam hai")
-   await asyncio.wait_for(to_file(track), 90)
+   await ensure_local(track)
   except Exception as ex:
-   print("Video pre-download fail, direct stream:", repr(ex)[:180])
+   print("Download fail, direct stream:", repr(ex)[:180])
+
  await ensure_mtproto_connected()
  first_error = None
  try:
@@ -1201,8 +1226,8 @@ async def send_card(chat_id, track):
 async def progress(chat_id, track, message):
  while core.queues.get(chat_id) and core.queues[chat_id][0] is track:
   await asyncio.sleep(core.PROGRESS_INTERVAL)
-  if chat_id in core.paused or track.get("video"):
-   continue        # video ke beech poster banana = lag
+  if chat_id in core.paused:
+   continue
   if not core.queues.get(chat_id) or core.queues[chat_id][0] is not track:
    break
   try:
@@ -1268,6 +1293,11 @@ async def watch_end(chat_id, track):
  while core.queues.get(chat_id) and core.queues[chat_id][0] is track:
   await asyncio.sleep(5)
   queue = core.queues.get(chat_id)
+  if queue and queue[0] is track and len(queue) > 1:
+   upcoming = queue[1]
+   if upcoming.get("remote") and not upcoming.get("prefetched"):
+    upcoming["prefetched"] = True
+    core.spawn(prefetch_next(upcoming))
   if (not queue or queue[0] is not track or len(queue) > 1 or "next_task" in track
     or chat_id in core.loops or core.waiting_groups or not cfg(chat_id)["autoplay"]
     or track["duration"] - await position(chat_id, track) > 45):
@@ -2129,9 +2159,9 @@ async def main():
  await core.calls.start()
  print("Bot chal raha hai.")
  await core.bot.run_until_disconnected()
-PREFETCH = 1          # 700 MB host: warm only the top result
+PREFETCH = 0          # 700 MB host: warm only the top result
 SC_FALLBACK = True    # YouTube block kare to SoundCloud se bajao
-HEDGE_DELAY = 2.5     # next fallback after short wait; YTDL pool caps concurrency
+HEDGE_DELAY = 12     # next fallback after short wait; YTDL pool caps concurrency
 YT_ID = re.compile(r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:\S*&)?v=|shorts/|live/|embed/))([\w-]{11})")
 YTDL_POOL = ThreadPoolExecutor(2, thread_name_prefix="ytdl")
 resolved: OrderedDict = OrderedDict()
@@ -2199,7 +2229,7 @@ async def hedged(url, video):
   if waiting:
    name, make, number = waiting.pop(0)
    running[in_pool(extract_stream, url, video, make())] = (name, number)
-  delay = HEDGE_DELAY if core.active_chat is None else 6   # playback ke time kam parallel kaam
+  delay = HEDGE_DELAY if core.active_chat is None else 25   # playback ke time kam parallel kaam
   limit = delay if waiting else max(0, deadline - time.monotonic())
   done, _ = await asyncio.wait(running, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
   if not done and not waiting:
