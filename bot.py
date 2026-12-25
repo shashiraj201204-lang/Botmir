@@ -2492,6 +2492,9 @@ async def main():
     add = core.bot.add_event_handler
     add(on_command, events.NewMessage(
         incoming=True,
-        pattern=r"(?is)^/(start|help|play|vplay|music|vmusic|nowplay|nowvplay|queue|saveplay|playlist|"
-                r"delplaylist|delplylst|delplay|pause|resume|skip|stop|loop|shuffle|ping|id|"
-                r"admin|botdel|bot|search|ytimpt|stats|settings|replay|remove|unbanmusic|banmusi
+        pattern=(
+            r"(?is)^/(start|help|play|vplay|music|vmusic|"
+            r"nowplay|nowvplay|queue|saveplay|playlist|"
+            r"delplaylist|delplylst|delplay|pause|resume|"
+            r"skip|stop|loop|shuffle|ping|id|admin|botdel|bot|"
+            r"search|ytimpt|stats|set
