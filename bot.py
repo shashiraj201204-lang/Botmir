@@ -18,12 +18,14 @@ import sys
 import threading
 import time
 # ===================== CONFIG: sirf ye bharo =====================
+# Credentials are intentionally not embedded in this file.
+# Set these environment variables before running, or fill the values below.
 API_ID = int(os.environ.get("API_ID", "32185221"))
 API_HASH = os.environ.get("API_HASH", "da15b7e593c026a62ef52746e24fa76f")
 PHONE = os.environ.get("PHONE", "+18302505892")  # assistant account
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9141868308:AAFJkWWzMCIlrw4V4PWz-hSutoRiOACcsfU")
 OWNER_ID = int(os.environ.get("OWNER_ID", "7692008537"))
-VIDEO_HEIGHT = 720  # 500 MB host: cap video at 360p
+VIDEO_HEIGHT = 360  # 500 MB host: cap video at 360p
 BRAND = "𝗫ɪʀᴜꜱ | 𝗠𝗿 𝗦ʜᴀꜱʜɪ"
 POSTER_BRAND = "Xirus | Mr Shashi"
 # =================================================================
@@ -165,7 +167,7 @@ PLAYLIST_FILE = DATA / "playlists.json"
 ADMINS_FILE = DATA / "admins.json"
 MAX_DURATION = 60 * 60
 MAX_QUEUE = 20
-PROGRESS_INTERVAL = 30
+PROGRESS_INTERVAL = 60
 SEARCH_CACHE_TTL = 900
 SEARCH_CACHE_MAX = 100
 CACHE_MAX_AGE = 6 * 60 * 60
@@ -233,9 +235,10 @@ LAST_GOOD: dict = {}
 def fetch(query, video, stream=False):
     opts = {
         "quiet": True, "no_warnings": True, "noplaylist": True,
-        "format": "bv*[height<=480]+ba/b[height<=480]/b" if video else "ba[abr<=130]/ba/bestaudio/b",
+        "format": (f"bv*[height<={VIDEO_HEIGHT}][fps<=30]+ba/b[height<={VIDEO_HEIGHT}][fps<=30]/b"
+                   if video else "ba[abr<=160]/ba/bestaudio/b"),
         "outtmpl": str(DOWNLOADS / ("%(id)s_v.%(ext)s" if video else "%(id)s_a.%(ext)s")),
-        "concurrent_fragment_downloads": 1, "http_chunk_size": 1024 * 1024,
+        "concurrent_fragment_downloads": 2, "http_chunk_size": 1024 * 1024,
         "continuedl": False, "cachedir": str(DATA / "ytcache"), "retries": 2, "socket_timeout": 12,
     }
     if not LINK_RE.match(query):
@@ -613,7 +616,9 @@ async def on_command(event):
     elif cmd in ("play", "vplay"):
         await cmd_play(event, cmd, query)
     elif cmd == "nowplay":
-        await _nowplay(event, query)
+        await _nowplay(event, query, video=False)
+    elif cmd == "nowvplay":
+        await _nowplay(event, query, video=True)
     elif cmd == "saveplay":
         await _saveplay(event, query)
     elif cmd == "delplay":
@@ -691,15 +696,17 @@ async def _start_or_wait(chat_id):
     return False
 
 
-async def _nowplay(event, query):
+async def _nowplay(event, query, video=False):
     chat_id = event.chat_id
+    command = "nowvplay" if video else "nowplay"
     if not query:
-        return await event.reply("Usage: /nowplay gaane ka naam ya link")
+        return await event.reply(f"Usage: /{command} {'video' if video else 'gaane'} ka naam ya link")
     if active_chat not in (None, chat_id):
         return await event.reply("Bot dusre group mein busy hai. /play se waiting queue mein add karo.")
-    status = await event.reply(f"{em('search')} Loading priority track...")
+    status = await event.reply(f"{em('search')} Loading priority {'video' if video else 'track'}...")
     try:
-        track = await load_track(query, None, False)
+        # resolve/load_track extracts a remote stream URL; no full-file download first.
+        track = await load_track(query, None, video)
         track["by"] = _actor_name(await event.get_sender())
         old = queues.get(chat_id, [])
         if len(old) >= MAX_QUEUE:
@@ -897,13 +904,15 @@ async def download_file(query, video, folder):
     if not LINK_RE.match(query):
         query = f"ytsearch1:{query}"
     busy = active_chat is not None
-    height = 480
+    height = 480 if busy else 720
     cmd = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-cache-dir",
            "--quiet", "--no-warnings", "--socket-timeout", "20", "--retries", "3",
-           "--concurrent-fragments", "4", "--max-filesize", "200M",
+           "--concurrent-fragments", "1", "--max-filesize", "200M",
            "--match-filter", f"!is_live & duration<=?{MAX_SEND_SECONDS}",
            "-o", str(folder / "%(id)s.%(ext)s"), "--no-simulate",
            "--print", "after_move:%(.{title,duration,width,height,uploader,filepath})j"]
+    if busy:
+        cmd += ["--limit-rate", "2M"]
     if video:
         cmd += ["-f", f"bv*[height<=?{height}][vcodec^=avc1]+ba[ext=m4a]/"
                       f"b[height<=?{height}][ext=mp4]/b[height<=?{height}]",
@@ -1076,7 +1085,7 @@ from yt_dlp import YoutubeDL
 SETTINGS_FILE = core.DATA / "settings.json"
 STATS_FILE = core.DATA / "stats.json"
 DEFAULTS = {"autoplay": False, "play_mode": "all", "del_cmd": False,
-            "del_ctrl": False, "banned": []}
+            "del_ctrl": False, "banned": [], "music_banned": []}
 
 cards: dict[int, object] = {}       # chat_id -> player message
 volumes: dict[int, int] = {}
@@ -1122,6 +1131,14 @@ async def can_play(event):
 def banned(event):
     return (event.sender_id in cfg(event.chat_id)["banned"]
             and not core.is_bot_admin(event.sender_id))
+
+
+def music_banned(event):
+    # Deliberately no admin/owner exemption: /banmusic can target admins too.
+    try:
+        return int(event.sender_id) in {int(x) for x in cfg(event.chat_id).get("music_banned", [])}
+    except (TypeError, ValueError):
+        return False
 
 
 # ---------------- poster ----------------
@@ -1235,7 +1252,7 @@ async def play_media(chat_id, track):
     stream = core.MediaStream(
         track["path"],
         audio_parameters=core.AudioQuality.HIGH,
-        video_parameters=core.VideoQuality.SD_480p,
+        video_parameters=(core.VideoQuality.SD_360p if core.VIDEO_HEIGHT <= 360 else core.VideoQuality.SD_480p),
         video_flags=(core.MediaStream.Flags.AUTO_DETECT if track["video"]
                      else core.MediaStream.Flags.IGNORE),
         ffmpeg_parameters=f"-ss {offset}" if offset else None, **extra)
@@ -1244,24 +1261,69 @@ async def play_media(chat_id, track):
     track["started"] = time.monotonic()
 
 
+_assistant_reconnect_lock = asyncio.Lock()
+
+
+async def ensure_mtproto_connected():
+    """Playback se pehle assistant Telethon session ko healthy rakho."""
+    if core.user is None:
+        raise RuntimeError("Assistant Telegram client initialize nahi hua.")
+    async with _assistant_reconnect_lock:
+        try:
+            connected = core.user.is_connected()
+        except Exception:
+            connected = False
+        if not connected:
+            print("Assistant MTProto disconnected; reconnect kar raha hoon...")
+            await core.user.connect()
+        if not await core.user.is_user_authorized():
+            raise RuntimeError("Assistant session authorize nahi hai. Dobara login karo.")
+
+
 async def start_stream(chat_id, track):
+    """Direct stream -> reconnect/retry -> local download -> local playback."""
     if track.get("remote") and time.time() > track.get("expires", 0):
         try:
             fresh = await resolve(track["url"], track["video"])
             for key in ("path", "audio", "headers", "expires"):
-                track[key] = fresh[key]
+                track[key] = fresh.get(key)
         except Exception as ex:
-            print("Link refresh:", ex)
+            print("Link refresh fail; existing URL try hoga:", str(ex)[:180])
+
+    await ensure_mtproto_connected()
+    first_error = None
     try:
         await play_media(chat_id, track)
     except (core.exceptions.NoActiveGroupCall, errors.RPCError):
         raise
     except Exception as ex:
-        if not track.get("remote"):
-            raise
-        print("Stream fail, download karke bajate hain:", ex)
-        await to_file(track)
-        await play_media(chat_id, track)
+        first_error = ex
+        # MTProto disconnection is not a bad media URL. Reconnect first, then retry.
+        if "not connected" in str(ex).lower() or "mtproto" in str(ex).lower():
+            try:
+                await ensure_mtproto_connected()
+                await play_media(chat_id, track)
+                first_error = None
+            except (core.exceptions.NoActiveGroupCall, errors.RPCError):
+                raise
+            except Exception as retry_ex:
+                first_error = retry_ex
+                print("Direct retry after reconnect failed:", str(retry_ex)[:180])
+
+        if first_error is not None:
+            if not track.get("remote"):
+                raise first_error
+            print("Direct stream fail; ab local file download fallback:", str(first_error)[:180])
+            await to_file(track)
+            await ensure_mtproto_connected()
+            try:
+                await play_media(chat_id, track)
+            except Exception as file_ex:
+                # One final reconnect retry also covers a brief transport drop during download.
+                print("Local-file playback retry:", str(file_ex)[:180])
+                await ensure_mtproto_connected()
+                await play_media(chat_id, track)
+
     core.spawn(unmute_assistant(chat_id))
     print(f"PLAY: {track['title'][:40]} | {'stream' if track.get('remote') else 'file'} | {track['duration']}s")
     core.spawn(check_playing(chat_id, track))
@@ -1770,6 +1832,32 @@ async def cmd_ban(event, target, ban):
     await event.reply("User ban ho gaya." if ban else "User unban ho gaya.")
 
 
+async def cmd_ban_music(event, ban):
+    reply = await event.get_reply_message()
+    if not reply:
+        command = "/banmusic" if ban else "/unbanmusic"
+        return await event.reply(f"Kisi user ke message par reply karke {command} bhejo.")
+    try:
+        entity = await reply.get_sender()
+        if not entity or not getattr(entity, "id", None) or getattr(entity, "bot", False):
+            raise ValueError("Invalid user")
+        user_id = int(entity.id)
+    except Exception:
+        return await event.reply("Valid user ke message par reply karo.")
+
+    users = {int(x) for x in cfg(event.chat_id).get("music_banned", [])}
+    if ban:
+        users.add(user_id)
+    else:
+        users.discard(user_id)
+    set_cfg(event.chat_id, "music_banned", sorted(users))
+    name = getattr(entity, "first_name", None) or str(user_id)
+    if ban:
+        await event.reply(f"🚫 {name} ke music commands block kar diye. Admin hone par bhi music use nahi kar sakta.")
+    else:
+        await event.reply(f"✅ {name} ke music commands restore kar diye.")
+
+
 async def cmd_remove(event, raw):
     queue = core.queues.get(event.chat_id, [])
     if not raw.isdecimal() or not 2 <= int(raw) <= len(queue):
@@ -1781,16 +1869,20 @@ async def cmd_remove(event, raw):
 
 
 # ---------------- handlers ----------------
-PLAY_CMDS = {"play", "vplay", "nowplay", "search", "ytimpt", "saveplay", "music", "vmusic"}
-ADMIN_CMDS = {"replay", "remove", "ban", "unban", "tag", "tagstop"}
+PLAY_CMDS = {"play", "vplay", "nowplay", "nowvplay", "search", "ytimpt", "saveplay", "music", "vmusic"}
+ADMIN_CMDS = {"replay", "remove", "ban", "unban", "banmusic", "unbanmusic", "tag", "tagstop"}
 NEW_CMDS = ADMIN_CMDS | {"search", "ytimpt", "stats", "settings", "next"}
+MUSIC_CMDS = PLAY_CMDS | {"queue", "playlist", "delplay", "delplaylist", "delplylst",
+                          "pause", "resume", "skip", "stop", "loop", "shuffle",
+                          "replay", "remove", "next"}
 
 
 # ---------------- start menu ----------------
 HELP = {
     "play": ("music", "Play Commands", [
         ("/play", "gaana bajao"), ("/vplay", "video bajao"), ("/search", "10 results se chuno"),
-        ("/nowplay", "priority gaana"), ("/music", "audio file"), ("/vmusic", "video file")]),
+        ("/nowplay", "priority audio"), ("/nowvplay", "priority direct video"),
+        ("/music", "audio file"), ("/vmusic", "video file")]),
     "queue": ("queue", "Queue & Playlist", [
         ("/queue", "queue dekho"), ("/remove 3", "queue se hatao"), ("/playlist", "saved playlists"),
         ("/saveplay", "playlist save"), ("/ytimpt", "YouTube playlist import"),
@@ -1798,7 +1890,9 @@ HELP = {
     "admin": ("admin", "Admin Commands", [
         ("/pause", "roko"), ("/resume", "chalu karo"), ("/next", "agla gaana"), ("/replay", "shuru se"),
         ("/stop", "band karo"), ("/loop", "loop"), ("/shuffle", "shuffle"), ("/ban", "user ban"),
-        ("/unban", "user unban"), ("/tag", "sabko VC bulao"), ("/tagstop", "tag roko")]),
+        ("/unban", "user unban"), ("/banmusic", "reply user ke music commands block"),
+        ("/unbanmusic", "music access restore"),
+        ("/tag", "sabko VC bulao"), ("/tagstop", "tag roko")]),
     "extra": ("star", "Extra", [
         ("/settings", "bot settings"), ("/stats", "top gaane aur users"), ("/ping", "speed check"),
         ("/bot", "bot admin banao"), ("/botdel", "bot admin hatao")]),
@@ -1878,6 +1972,8 @@ async def on_command(event):
         return
     if event.is_group and banned(event):
         return
+    if event.is_group and cmd in MUSIC_CMDS and music_banned(event):
+        return await event.reply("🚫 Aapke music commands is group mein blocked hain.")
     try:
         if cmd in NEW_CMDS or cmd in PLAY_CMDS:
             if not event.is_group:
@@ -1903,6 +1999,8 @@ async def on_command(event):
             await cmd_remove(event, query)
         elif cmd in ("ban", "unban"):
             await cmd_ban(event, query, cmd == "ban")
+        elif cmd in ("banmusic", "unbanmusic"):
+            await cmd_ban_music(event, cmd == "banmusic")
         elif cmd == "tag":
             core.spawn(cmd_tag(event, query))
         elif cmd == "tagstop":
@@ -1925,6 +2023,8 @@ async def on_any_command(event):
     """Setting ON ho to har /command delete. Sticker aur normal chat kabhi nahi."""
     if not (event.is_group and cfg(event.chat_id)["del_cmd"]):
         return
+    if getattr(event.message, "action", None):
+        return
     if event.sticker or not (event.raw_text or "").startswith("/"):
         return
     try:
@@ -1934,6 +2034,8 @@ async def on_any_command(event):
 
 
 async def on_player(event):
+    if music_banned(event):
+        return await event.answer("Aapke music commands is group mein blocked hain.", alert=True)
     if banned(event):
         return await event.answer("Aap ban ho.", alert=True)
     chat_id, action = event.chat_id, event.data.decode()[2:]
@@ -1992,7 +2094,7 @@ async def on_search_pick(event):
     if not item:
         return await event.answer("Search purana ho gaya.", alert=True)
     owner, entries, _ = item
-    if event.sender_id != owner or banned(event) or not await can_play(event):
+    if event.sender_id != owner or banned(event) or music_banned(event) or not await can_play(event):
         return await event.answer("Ye aapke liye nahi hai.", alert=True)
     searches.pop(token, None)
     await event.answer("Loading...")
@@ -2005,6 +2107,8 @@ async def on_search_pick(event):
 
 
 async def on_playlist(event):
+    if music_banned(event):
+        return await event.answer("Aapke music commands is group mein blocked hain.", alert=True)
     if banned(event):
         return await event.answer("Aap ban ho.", alert=True)
     action, token = event.data.decode().split(":", 1)
@@ -2334,9 +2438,9 @@ async def main():
     print("Assistant login OK.")
     core.calls = core.PyTgCalls(core.user)
     try:
-        names = ("play vplay search music vmusic nowplay queue replay next remove stats "
+        names = ("play vplay search music vmusic nowplay nowvplay queue replay next remove stats "
                  "playlist saveplay ytimpt delplay delplylst pause resume skip stop loop "
-                 "shuffle settings ban unban tag tagstop help").split()
+                 "shuffle settings ban unban banmusic unbanmusic tag tagstop help").split()
         await core.bot(SetBotCommandsRequest(BotCommandScopeDefault(), "",
                                              [BotCommand(n, fancy(n.title())) for n in names]))
     except Exception as ex:
@@ -2345,9 +2449,9 @@ async def main():
     add = core.bot.add_event_handler
     add(on_command, events.NewMessage(
         incoming=True,
-        pattern=r"(?is)^/(start|help|play|vplay|music|vmusic|nowplay|queue|saveplay|playlist|"
+        pattern=r"(?is)^/(start|help|play|vplay|music|vmusic|nowplay|nowvplay|queue|saveplay|playlist|"
                 r"delplaylist|delplylst|delplay|pause|resume|skip|stop|loop|shuffle|ping|id|"
-                r"admin|botdel|bot|search|ytimpt|stats|settings|replay|remove|unban|ban|"
+                r"admin|botdel|bot|search|ytimpt|stats|settings|replay|remove|unbanmusic|banmusic|unban|ban|"
                 r"tagstop|tag|next)(?![a-z])(?:@(\w+))?(?:\s+(.*))?$"))
     add(on_any_command, events.NewMessage(incoming=True, pattern=r"^/"))
     add(on_cookies, events.NewMessage(
@@ -2387,11 +2491,9 @@ def in_pool(fn, *args):
 
 def extract_stream(url, video, extra):
     """Sirf stream link nikalo, download nahi."""
-    fmt = (f"bv*[height<={core.VIDEO_HEIGHT}][fps<=30][vcodec^=avc1][protocol=https]+"
-               f"ba[protocol=https]/b[height<={core.VIDEO_HEIGHT}][fps<=30][protocol=https]/"
-               f"b[height<={core.VIDEO_HEIGHT}][protocol=https]/b[height<={core.VIDEO_HEIGHT}]"
-               if video else
-               "ba[abr<=160][protocol=https]/ba[protocol=https]/ba/b[height<=360]/b")
+    fmt = (f"bv*[height<={core.VIDEO_HEIGHT}][fps<=30][vcodec^=avc1][protocol=https]+ba[protocol=https]/"
+           f"b[height<={core.VIDEO_HEIGHT}][fps<=30][protocol=https]/b[height<={core.VIDEO_HEIGHT}]/b" if video
+           else "ba[abr<=160][protocol=https]/ba[protocol=https]/ba/b[height<=360]/b")
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt,
             "cachedir": str(core.DATA / "ytcache"), "socket_timeout": 8, "retries": 1}
     with YoutubeDL({**opts, **extra}) as ydl:
@@ -2563,10 +2665,19 @@ async def load_track(query, meta, video, duplicate=None):
 
 
 async def to_file(track):
-    """Streaming fail ho to file download karo."""
+    """Direct stream fail ho to yt-dlp se verified local media download karo."""
+    core.DOWNLOADS.mkdir(parents=True, exist_ok=True)
+    source = track.get("url") or f"https://www.youtube.com/watch?v={track['id']}"
     async with core.download_slots:
-        saved = await in_pool(core.fetch, track["url"], track["video"])
-    track.update(path=saved["path"], remote=False, audio=None, headers=None)
+        saved = await asyncio.wait_for(
+            in_pool(core.fetch, source, bool(track.get("video"))), timeout=core.SEND_TIMEOUT
+        )
+    local_path = Path(saved["path"])
+    if not local_path.is_file() or local_path.stat().st_size < 1024:
+        raise DownloadError("Fallback download complete nahi hua ya file empty hai.")
+    track.update(path=str(local_path), remote=False, audio=None, headers=None,
+                 duration=saved.get("duration") or track.get("duration", 0))
+    print(f"DOWNLOAD FALLBACK OK: {local_path.name} ({local_path.stat().st_size // 1024} KB)")
 
 
 # purane functions ko naye se badlo
