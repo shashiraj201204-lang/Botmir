@@ -25,11 +25,9 @@ API_HASH = os.environ.get("API_HASH", "da15b7e593c026a62ef52746e24fa76f")
 PHONE = os.environ.get("PHONE", "+918709934146")  # assistant account
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9141868308:AAFJkWWzMCIlrw4V4PWz-hSutoRiOACcsfU")
 OWNER_ID = int(os.environ.get("OWNER_ID", "7692008537"))
-VIDEO_HEIGHT = int(os.environ.get("VIDEO_HEIGHT", "360"))  # lag ho to 240
-VIDEO_FPS = int(os.environ.get("VIDEO_FPS", "24"))         # 30 se kam CPU load
-SMOOTH_MAX_SECONDS = 10 * 60          # itne tak ki video pehle download hogi
-SMOOTH_MIN_FREE = 150 * 1024 * 1024   # isse kam jagah ho to direct stream
-SMOOTH_WAIT = 90                      # download ka max intezaar (seconds)
+VIDEO_HEIGHT = 360  # 500 MB host: cap video at 360p
+VIDEO_FPS = int(os.environ.get("VIDEO_FPS", "24"))  # abhi bhi lag ho to 20 karo
+LOCAL_VIDEO_MAX = 15 * 60  # itne tak ki video pehle download hogi, phir bina buffer chalegi
 BRAND = "𝗫ɪʀᴜꜱ | 𝗠𝗿 𝗦ʜᴀꜱʜɪ"
 POSTER_BRAND = "Xirus | Mr Shashi"
 # =================================================================
@@ -159,9 +157,7 @@ from telethon.tl.types import (DocumentAttributeAudio, DocumentAttributeVideo,
                                MessageEntityBold, MessageEntityCustomEmoji)
 from pytgcalls import PyTgCalls, exceptions
 from pytgcalls import filters as call_filters
-from pytgcalls.types import AudioQuality, ChatUpdate, GroupCallConfig, MediaStream, StreamEnded
-from pytgcalls.types.raw import VideoParameters
-from pytgcalls import ffmpeg as ffmpeg_engine
+from pytgcalls.types import AudioQuality, ChatUpdate, GroupCallConfig, MediaStream, StreamEnded, VideoQuality
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
@@ -173,7 +169,7 @@ PLAYLIST_FILE = DATA / "playlists.json"
 ADMINS_FILE = DATA / "admins.json"
 MAX_DURATION = 60 * 60
 MAX_QUEUE = 20
-PROGRESS_INTERVAL = 15
+PROGRESS_INTERVAL = 60
 SEARCH_CACHE_TTL = 900
 SEARCH_CACHE_MAX = 100
 CACHE_MAX_AGE = 6 * 60 * 60
@@ -201,27 +197,6 @@ waiting_groups: list = []
 intentional_leaves: set = set()
 search_cache: OrderedDict = OrderedDict()
 LINK_RE = re.compile(r"^https?://", re.I)
-
-
-def add_fade_effects():
-    """py-tgcalls ke ffmpeg options mein video/audio fade-in jodo."""
-    original = getattr(ffmpeg_engine, "_build_ffmpeg_options", None)
-    if not original:
-        print("Fade effect: is py-tgcalls version mein support nahi.")
-        return
-
-    def with_fade(params):
-        options = original(params)
-        if "-vf" in options:       # size library khud tay karti hai, bas filter jodo
-            options[options.index("-vf") + 1] += ":flags=fast_bilinear,fade=t=in:st=0:d=1"
-        elif "s16le" in options:
-            options += ["-af", "afade=t=in:st=0:d=1.5"]
-        return options
-
-    ffmpeg_engine._build_ffmpeg_options = with_fade
-
-
-add_fade_effects()
 
 
 def spawn(coro):
@@ -263,10 +238,9 @@ def fetch(query, video, stream=False):
     opts = {
         "quiet": True, "no_warnings": True, "noplaylist": True,
         "format": (f"bv*[height<={VIDEO_HEIGHT}][fps<=30][vcodec^=avc1]+ba[ext=m4a]/"
-                   f"b[height<={VIDEO_HEIGHT}][vcodec^=avc1]/bv*[height<={VIDEO_HEIGHT}][fps<=30]+ba/"
-                   f"b[height<={VIDEO_HEIGHT}]/wv*+ba/w"
+                   f"b[height<={VIDEO_HEIGHT}][vcodec^=avc1]/"
+                   f"bv*[height<={VIDEO_HEIGHT}][fps<=30]+ba/b[height<={VIDEO_HEIGHT}][fps<=30]/b"
                    if video else "ba[abr<=160]/ba/bestaudio/b"),
-        "max_filesize": 150 * 1024 * 1024,
         "outtmpl": str(DOWNLOADS / ("%(id)s_v.%(ext)s" if video else "%(id)s_a.%(ext)s")),
         "concurrent_fragment_downloads": 2, "http_chunk_size": 1024 * 1024,
         "continuedl": False, "cachedir": str(DATA / "ytcache"), "retries": 2, "socket_timeout": 12,
@@ -386,7 +360,7 @@ def fancy(text):
 
 def btn(label, data, style=None):
     return Button.inline(fancy(label), data.encode(),
-                         style=style or random.choice(["primary", "success", "danger"]))
+                         style=style or "primary")
 
 
 _answer = events.CallbackQuery.Event.answer
@@ -481,6 +455,7 @@ def card_text(track, heading, chat_id=None):
     return (f"{em('music')} {heading}\n\n{track['title'][:80]}\n\n"
             f"{em('time')} {stylize('Duration:')} {clock(track['duration'])}\n"
             f"{em('user')} {stylize('Requested by:')} {track.get('by') or '-'}\n\n"
+            f"▁▃▅▇▅▃▁▃▅▇▅▃▁\n"
             f"{em('brand')} {BRAND}")
 
 
@@ -734,12 +709,10 @@ async def _nowplay(event, query, video=False):
     if active_chat not in (None, chat_id):
         return await event.reply("Bot dusre group mein busy hai. /play se waiting queue mein add karo.")
     status = await event.reply(f"{em('search')} Loading priority {'video' if video else 'track'}...")
-    spinner = core.spawn(animate(status))
     try:
         # resolve/load_track extracts a remote stream URL; no full-file download first.
         track = await load_track(query, None, video)
         track["by"] = _actor_name(await event.get_sender())
-        await smooth_prepare(track)      # queue mein daalne se pehle download
         old = queues.get(chat_id, [])
         if len(old) >= MAX_QUEUE:
             raise ValueError("Queue full hai.")
@@ -750,10 +723,8 @@ async def _nowplay(event, query, video=False):
             stop_progress(chat_id)
             await start_stream(chat_id, track)
             await send_card(chat_id, track)
-        await stop_animation(spinner)
         await status.delete()
     except Exception as exc:
-        await stop_animation(spinner)
         await status.edit(oops(exc))
 
 
@@ -933,17 +904,15 @@ async def _playlist_callback(event):
 
 # ---------- /music /vmusic ----------
 async def download_file(query, video, folder):
-    free_mb = shutil.disk_usage(folder).free // (1024 * 1024)
-    if free_mb < 120:
+    if shutil.disk_usage(folder).free < 600 * 1024 * 1024:
         raise ValueError("Server par jagah kam hai.")
-    max_mb = min(100, free_mb // 3)      # merge ke liye extra jagah bachao
     if not LINK_RE.match(query):
         query = f"ytsearch1:{query}"
     busy = active_chat is not None
-    height = 360 if busy else 480
+    height = 480 if busy else 720
     cmd = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-cache-dir",
            "--quiet", "--no-warnings", "--socket-timeout", "20", "--retries", "3",
-           "--concurrent-fragments", "1", "--max-filesize", f"{max_mb}M",
+           "--concurrent-fragments", "1", "--max-filesize", "200M",
            "--match-filter", f"!is_live & duration<=?{MAX_SEND_SECONDS}",
            "-o", str(folder / "%(id)s.%(ext)s"), "--no-simulate",
            "--print", "after_move:%(.{title,duration,width,height,uploader,filepath})j"]
@@ -988,7 +957,7 @@ async def download_file(query, video, folder):
             if lines:
                 info = json.loads(lines[-1])
                 return info, info["filepath"]
-            raise ValueError(f"Nahi bhej sakta: live, bahut lamba ya {max_mb}MB se bada.")
+            raise ValueError("Nahi bhej sakta: live, bahut lamba ya 200MB se bada.")
         if proc.returncode < 0:
             raise ValueError("Server ki RAM kam padi.")
         error = err.decode(errors="replace").strip()[-250:] or error
@@ -1099,6 +1068,7 @@ import io
 import unicodedata
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+import shutil
 import zipfile
 import json
 import random
@@ -1116,6 +1086,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from telethon import Button, TelegramClient, errors, events, utils
 from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.types import BotCommand, BotCommandScopeDefault, InputMessageEntityMentionName
+from pytgcalls.types.raw import VideoParameters
 from yt_dlp import YoutubeDL
 
 SETTINGS_FILE = core.DATA / "settings.json"
@@ -1234,50 +1205,34 @@ def make_base(track):
 
 
 def make_thumb(track, elapsed=0):
-    """Poster ek hi baar banta hai; progress ab caption mein chalta hai."""
-    if "poster" not in track:
-        data = io.BytesIO()
-        make_base(track).save(data, "JPEG", quality=85)
-        track["poster"] = data.getvalue()
-    out = io.BytesIO(track["poster"])
+    if "base" not in track:
+        track["base"] = make_base(track)
+    img = track["base"].copy()
+    d = ImageDraw.Draw(img)
+    total = max(track.get("duration", 0), 1)
+    x = 590 + int(580 * min(max(elapsed / total, 0), 1))
+    d.rounded_rectangle((590, 512, 1170, 522), 5, fill=(110, 105, 130))
+    d.rounded_rectangle((590, 512, max(x, 600), 522), 5, fill=track["accent"])
+    d.ellipse((x - 13, 504, x + 13, 530), fill="white")
+    for i in range(12):                       # equalizer effect
+        height = random.randint(10, 60)
+        left = 970 + i * 17
+        d.rounded_rectangle((left, 190 - height, left + 10, 190), 4, fill=track["accent"])
+    small = font(24, "Medium")
+    d.text((590, 540), core.clock(elapsed), font=small, fill="white")
+    d.text((1170, 540), core.clock(total), font=small, fill="white", anchor="ra")
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=85)
+    out.seek(0)
     out.name = "card.jpg"
     return out
-
-
-# ---------------- animation ----------------
-def progress_bar(elapsed, total, tick=0):
-    done = int(12 * min(max(elapsed / max(total, 1), 0), 1))
-    wave = "▁▃▅▇▅▃"
-    equalizer = "".join(wave[(tick + i * 2) % len(wave)] for i in range(7))
-    return f"{equalizer}\n{'▰' * done}{'▱' * (12 - done)}\n{core.clock(elapsed)} • {core.clock(total)}"
-
-
-def player_text(track, chat_id, elapsed, tick=0):
-    return (core.card_text(track, "Now Playing", chat_id) + "\n\n"
-            + progress_bar(elapsed, track["duration"], tick))
-
-
-async def animate(status):
-    try:
-        for step in range(8):          # limit: Telegram flood na lage
-            await asyncio.sleep(1.5)
-            n = step % 6 + 1
-            await status.edit(f"{core.em('search')} Loading {'▰' * n}{'▱' * (6 - n)}")
-    except Exception as ex:
-        print("Animation:", ex)
-
-
-async def stop_animation(task):
-    if task:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
 
 
 # ---------------- player ----------------
 def keys(track, menu=None):
     if menu:
         track["menu"] = menu
-    colors = track.setdefault("colors", random.choices(["primary", "success", "danger"], k=14))
+    colors = ["primary"] * 4 + ["danger", "success", "primary", "primary", "primary", "danger", "primary", "primary"]
     b = lambda slot, label, data, n: core.button(slot, label, f"x:{data}", colors[n])
     if track.get("menu") == "vol":
         return [[b("music", "Volume -", "down", 0), b("music", "Volume +", "up", 1)],
@@ -1305,14 +1260,18 @@ async def play_media(chat_id, track):
         extra["headers"] = track.get("headers")
         if track.get("audio"):
             extra["audio_path"] = track["audio"]
+    params = [f"-ss {offset}"] if offset else []
+    if track["video"]:
+        # kam decode threads = kam RAM; fast_bilinear = halka scaling
+        params.append("--video -threads 2 ---end -sws_flags fast_bilinear")
     stream = core.MediaStream(
         track["path"],
         audio_parameters=core.AudioQuality.HIGH,
-        video_parameters=core.VideoParameters(core.VIDEO_HEIGHT * 16 // 9 // 2 * 2,
-                                              core.VIDEO_HEIGHT, core.VIDEO_FPS),
+        # adjust_by_height (default True): vertical video bhi 360p ke andar rahegi
+        video_parameters=VideoParameters(640, core.VIDEO_HEIGHT, core.VIDEO_FPS),
         video_flags=(core.MediaStream.Flags.AUTO_DETECT if track["video"]
                      else core.MediaStream.Flags.IGNORE),
-        ffmpeg_parameters="-threads 2" + (f" -ss {offset}" if offset else ""), **extra)
+        ffmpeg_parameters=" ".join(params) or None, **extra)
     core.intentional_leaves.discard(chat_id)
     await core.calls.play(chat_id, stream, config=core.GroupCallConfig(auto_start=False))
     track["started"] = time.monotonic()
@@ -1337,30 +1296,6 @@ async def ensure_mtproto_connected():
             raise RuntimeError("Assistant session authorize nahi hai. Dobara login karo.")
 
 
-preparing: set = set()     # in chats mein agli video download ho rahi hai
-
-
-async def smooth_prepare(track):
-    """Video pehle disk par utaro, taaki network atakne se playback na ruke."""
-    if (not track.get("video") or not track.get("remote") or track.get("smooth_tried")
-            or not 0 < track.get("duration", 0) <= core.SMOOTH_MAX_SECONDS):
-        return False
-    core.DOWNLOADS.mkdir(parents=True, exist_ok=True)
-    if core.shutil.disk_usage(core.DOWNLOADS).free < core.SMOOTH_MIN_FREE:
-        print("Smooth: jagah kam hai, direct stream.")
-        return False
-    track["smooth_tried"] = True
-    try:
-        await asyncio.wait_for(to_file(track), core.SMOOTH_WAIT)
-    except Exception as ex:
-        print("Smooth download skip, direct stream:", repr(ex)[:150])
-        used = {str(t["path"]) for q in core.queues.values() for t in q}
-        for part in core.DOWNLOADS.glob(f"{track['id']}_v*"):
-            if str(part) not in used:
-                part.unlink(missing_ok=True)
-    return True
-
-
 async def start_stream(chat_id, track):
     """Direct stream -> reconnect/retry -> local download -> local playback."""
     if track.get("remote") and time.time() > track.get("expires", 0):
@@ -1371,18 +1306,15 @@ async def start_stream(chat_id, track):
         except Exception as ex:
             print("Link refresh fail; existing URL try hoga:", str(ex)[:180])
 
-    preparing.add(chat_id)
-    try:
-        downloaded = await smooth_prepare(track)
-    finally:
-        preparing.discard(chat_id)
-    if downloaded:                       # download ke beech skip/stop hua?
-        queue = core.queues.get(chat_id)
-        if not queue or queue[0] is not track:
-            core.cleanup([track])
-            if not queue:
-                raise ValueError("Gaana rok diya gaya.")
-            return
+    if (track.get("remote") and track.get("video")
+            and 0 < track.get("duration", 0) <= core.LOCAL_VIDEO_MAX):
+        try:
+            core.DOWNLOADS.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(core.DOWNLOADS).free < 300 * 1024 * 1024:
+                raise OSError("disk mein jagah kam hai")
+            await asyncio.wait_for(to_file(track), 90)
+        except Exception as ex:
+            print("Video pre-download fail, direct stream:", repr(ex)[:180])
 
     await ensure_mtproto_connected()
     first_error = None
@@ -1485,7 +1417,7 @@ async def send_card(chat_id, track):
         history[chat_id] = (history.get(chat_id, []) + [norm(track["title"])])[-40:]
     track.pop("colors", None)
     track.pop("menu", None)
-    text = player_text(track, chat_id, track.get("offset", 0))
+    text = core.card_text(track, "Now Playing", chat_id)
     try:
         photo = await asyncio.to_thread(make_thumb, track, track.get("offset", 0))
     except Exception as ex:
@@ -1509,21 +1441,21 @@ async def send_card(chat_id, track):
             core.premium_on = was
     cards[chat_id] = message
     core.spawn(watch_end(chat_id, track))
-    core.updaters[chat_id] = core.spawn(progress(chat_id, track, message))
+    if photo:
+        core.updaters[chat_id] = core.spawn(progress(chat_id, track, message))
 
 
 async def progress(chat_id, track, message):
-    tick = 0
     while core.queues.get(chat_id) and core.queues[chat_id][0] is track:
         await asyncio.sleep(core.PROGRESS_INTERVAL)
-        if chat_id in core.paused:
-            continue
+        if chat_id in core.paused or track.get("video"):
+            continue        # video ke beech poster banana = lag
         if not core.queues.get(chat_id) or core.queues[chat_id][0] is not track:
             break
         try:
-            tick += 1
-            elapsed = min(await position(chat_id, track), track["duration"])
-            await message.edit(player_text(track, chat_id, elapsed, tick), buttons=keys(track))
+            photo = await asyncio.to_thread(make_thumb, track, await position(chat_id, track))
+            await message.edit(core.card_text(track, "Now Playing", chat_id), file=photo,
+                               buttons=keys(track))
         except errors.FloodWaitError as ex:
             await asyncio.sleep(ex.seconds)
         except errors.MessageNotModifiedError:
@@ -1644,7 +1576,7 @@ async def leave(chat_id, keep_loop=False):
 
 
 async def on_stream_end(client, update):
-    if update.stream_type != core.StreamEnded.Type.AUDIO or update.chat_id in preparing:
+    if update.stream_type != core.StreamEnded.Type.AUDIO:
         return
     queue = core.queues.get(update.chat_id)
     if queue:
@@ -1668,26 +1600,35 @@ async def on_stream_end(client, update):
     await old_stream_end(client, update)
 
 
+# ---------------- loading animation ----------------
+async def animate(message):
+    for step in range(1, 7):                    # limited edits: flood wait nahi
+        await asyncio.sleep(1.5)
+        try:
+            await message.edit(f"{core.em('search')} Loading\n{'▰' * step}{'▱' * (6 - step)}")
+        except Exception:
+            return
+
+
 # ---------------- queue (duplicate title block) ----------------
 async def queue_track(event, cmd, query, status, meta=None):
     chat_id = event.chat_id
     generation = core.stops.get(chat_id, 0)
     duplicate = lambda title: any(norm(t["title"]) == norm(title)
                                   for t in core.queues.get(chat_id, []))
-    spinner = core.spawn(animate(status)) if status else None
+    animation = core.spawn(animate(status)) if status else None
+    stop_animation = lambda: animation and animation.cancel()
     try:
         begin = time.monotonic()
         track, _ = await asyncio.gather(
             load_track(query, meta, cmd == "vplay", duplicate), core.ensure_assistant(chat_id))
         if track is None:
-            await stop_animation(spinner)
             if status:
+                stop_animation()
                 await status.edit("Ye gaana queue mein pehle se hai.")
             return None
         print(f"READY: {time.monotonic() - begin:.1f}s")
         track["by"] = core._actor_name(await event.get_sender())
-        if core.active_chat is None and not core.queues.get(chat_id):
-            await smooth_prepare(track)          # lock ke bahar download
         async with core.lock(chat_id):
             queue = core.queues.setdefault(chat_id, [])
             waiting = [t for t in queue[1:] if t.get("by") == "Autoplay"]
@@ -1697,19 +1638,19 @@ async def queue_track(event, cmd, query, status, meta=None):
             if (core.stops.get(chat_id, 0) != generation or duplicate(track["title"])
                     or len(queue) >= core.MAX_QUEUE):
                 core.cleanup([track])
-                await stop_animation(spinner)
                 if status:
+                    stop_animation()
                     await status.edit("Add nahi hua (stop, duplicate ya queue full).")
                 return None
             queue.append(track)
             number = len(queue)
-        started = await core._start_or_wait(chat_id)
-        await stop_animation(spinner)
-        if started:
+        if await core._start_or_wait(chat_id):
             if status:
+                stop_animation()
                 await status.delete()
         elif status:
             where = "Queue" if core.active_chat == chat_id else "Waiting queue"
+            stop_animation()
             await status.edit(f"{where} mein add hua #{number}\n{track['title']}")
         return track
     except Exception as ex:
@@ -1717,8 +1658,8 @@ async def queue_track(event, cmd, query, status, meta=None):
         error = ("Pehle group mein voice chat start karo."
                  if isinstance(ex, core.exceptions.NoActiveGroupCall) else core.oops(ex))
         print("Queue:", ex)
-        await stop_animation(spinner)
         if status:
+            stop_animation()
             await status.edit(error)
         return None
 
@@ -2313,7 +2254,7 @@ async def flush_logs():
 async def log_sender():
     while True:
         await flush_logs()
-        await asyncio.sleep(5)
+        await asyncio.sleep(20)
 
 
 DATA_FILES = ("settings.json", "stats.json", "playlists.json", "admins.json", "theme.json",
@@ -2520,49 +2461,37 @@ async def main():
     core.bot.add_event_handler(on_logs, events.NewMessage(
         incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/logs?(?:\s+(on|off))?$"))
     core.bot.add_event_handler(cmd_work, events.NewMessage(
-        incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/work$"))
-    core.bot.add_event_handler(on_work, events.CallbackQuery(data=re.compile(rb"^wf:")))
+        incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/work(?:@\w+)?$"))
+    core.bot.add_event_handler(on_work, events.CallbackQuery(pattern=rb"^wf:"))
+    core.spawn(log_sender())
     core.bot.add_event_handler(on_backup, events.NewMessage(
-        incoming=True, func=lambda e: e.is_private and e.sender_id == core.OWNER_ID,
-        pattern=r"(?i)^/backup$"))
+        incoming=True, func=lambda e: e.is_private, pattern=r"(?i)^/backup$"))
     core.bot.add_event_handler(on_restore, events.NewMessage(
-        incoming=True, func=lambda e: e.is_private and e.sender_id == core.OWNER_ID,
-        pattern=r"(?i)^/restore$"))
-    core.bot.add_event_handler(on_cookies, events.NewMessage(
-        incoming=True, func=lambda e: e.is_private and e.sender_id == core.OWNER_ID and bool(e.file)))
+        incoming=True, func=lambda e: e.is_private and bool(e.document)))
+    print("Bot login ho gaya. Ab assistant account check ho raha hai...")
 
-    # Main bot commands and interactive buttons.
-    command_pattern = re.compile(r"(?i)^/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s+([\s\S]+))?$")
-    core.bot.add_event_handler(on_command, events.NewMessage(incoming=True, pattern=command_pattern))
-    core.bot.add_event_handler(on_any_command, events.NewMessage(incoming=True))
-    core.bot.add_event_handler(on_help, events.CallbackQuery(data=re.compile(rb"^h:")))
-    core.bot.add_event_handler(on_settings, events.CallbackQuery(data=re.compile(rb"^s:")))
-    core.bot.add_event_handler(on_search_pick, events.CallbackQuery(data=re.compile(rb"^q:")))
-    core.bot.add_event_handler(on_player, events.CallbackQuery(data=re.compile(rb"^x:")))
-    core.bot.add_event_handler(on_playlist, events.CallbackQuery(data=re.compile(rb"^(?:plp|plx|pla|plv):")))
-
-    # Assistant user account: first run asks for OTP/password in the owner's bot DM.
     core.user = TelegramClient(str(core.DATA / "assistant_tl"), core.API_ID, core.API_HASH,
                                flood_sleep_threshold=60)
-    await core.user.start(phone=core.PHONE, code_callback=ask_code, password=ask_password)
-    core.calls = PyTgCalls(core.user)
-    await core.calls.start()
+    await core.user.connect()
+    if not await core.user.is_user_authorized():
+        print("Assistant login nahi hai. OTP bheja ja raha hai...")
+        await core.user.start(phone=core.PHONE, code_callback=ask_code, password=ask_password)
+        await core.bot.send_message(core.OWNER_ID, "Login successful. Bot ready hai.")
 
-    # Voice-chat lifecycle callbacks.
+    print("Assistant login OK.")
+    core.calls = core.PyTgCalls(core.user)
     try:
-        core.calls.add_handler(on_stream_end, call_filters.stream_end)
+        names = ("play vplay search music vmusic nowplay nowvplay queue replay next remove stats "
+                 "playlist saveplay ytimpt delplay delplylst pause resume skip stop loop "
+                 "shuffle settings ban unban banmusic unbanmusic tag tagstop help").split()
+        await core.bot(SetBotCommandsRequest(BotCommandScopeDefault(), "",
+                                             [BotCommand(n, fancy(n.title())) for n in names]))
     except Exception as ex:
-        print("Stream-end handler registration:", repr(ex))
-    try:
-        core.calls.add_handler(on_call_closed, call_filters.chat_update)
-    except Exception as ex:
-        print("Call-update handler registration:", repr(ex))
+        print("Menu:", ex)
 
-    load_work_state()
-    core.spawn(log_sender())
-    print("Xirus Music bot started successfully.")
-    await core.bot.run_until_disconnected()
-
-
-if __name__ == "__main__":
-    asyncio.run(guarded())
+    add = core.bot.add_event_handler
+    add(on_command, events.NewMessage(
+        incoming=True,
+        pattern=r"(?is)^/(start|help|play|vplay|music|vmusic|nowplay|nowvplay|queue|saveplay|playlist|"
+                r"delplaylist|delplylst|delplay|pause|resume|skip|stop|loop|shuffle|ping|id|"
+                r"admin|botdel|bot|search|ytimpt|stats|settings|replay|remove|unbanmusic|banmusi
