@@ -2,21 +2,6 @@
 Xirus Telegram VC Music Bot (all in one)
 Run: python all.py
 """
-import asyncio
-import base64
-import importlib.util
-import json
-import os
-import random
-import re
-import shlex
-import shutil
-import signal
-import site
-import subprocess
-import sys
-import threading
-import time
 # ===================== CONFIG: sirf ye bharo =====================
 API_ID = int(os.environ.get("API_ID", "32185221"))
 API_HASH = os.environ.get("API_HASH", "da15b7e593c026a62ef52746e24fa76f")
@@ -52,7 +37,21 @@ SLOTS = {"music": ["🎵", "🎶", "🎧", "🎤", "📀", "💿", "🔊"], "pau
          "search": ["🔎", "🔍"], "ok": ["✅", "✔️", "☑️"], "bad": ["❌", "🚫", "⚠️"],
          "add": ["➕"], "admin": ["⚙️", "🛠", "🤖"]}
 
-
+import asyncio
+import base64
+import importlib.util
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import signal
+import site
+import subprocess
+import sys
+import threading
+import time
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 from collections import OrderedDict
 from pathlib import Path
@@ -1275,6 +1274,19 @@ async def check_playing(chat_id, track):
     if queue and queue[0] is track and chat_id not in core.paused:
         played = await position(chat_id, track) - track.get("offset", 0)
         print(f"CHECK: 8s baad stream {played}s chala")
+        # Match manual /replay behavior if the first play request was accepted but
+        # the voice stream never advanced. Limit this recovery to one automatic retry.
+        if played < 2 and not track.get("start_retry_done"):
+            async with core.lock(chat_id):
+                current = core.queues.get(chat_id)
+                if (current and current[0] is track and chat_id not in core.paused
+                        and not track.get("start_retry_done")):
+                    track["start_retry_done"] = True
+                    try:
+                        print("CHECK: stream position stayed at zero; restarting once.")
+                        await start_stream(chat_id, track)
+                    except Exception as ex:
+                        print("Automatic start retry failed:", ex)
 
 
 async def unmute_assistant(chat_id):
@@ -1404,11 +1416,12 @@ async def autoplay_track(chat_id, last):
         print("Autoplay mix:", ex)
         return None
     used = set(history.get(chat_id, [])) | {norm(last["title"])}
+    video_mode = bool(last.get("video", False))
     picks = [e for e in entries if norm(e["title"]) not in used
              and (e.get("duration") or 0) <= core.MAX_DURATION]
     for start in range(0, min(len(picks), 6), 2):          # do-do ek saath
         results = await asyncio.gather(*[
-            resolve(f"https://www.youtube.com/watch?v={e['id']}", False)
+            resolve(f"https://www.youtube.com/watch?v={e['id']}", video_mode)
             for e in picks[start:start + 2]], return_exceptions=True)
         good = [r for r in results if isinstance(r, dict)]
         if good:
