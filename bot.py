@@ -19,7 +19,7 @@ import threading
 import time
 API_ID = int(os.environ.get("API_ID", "32185221"))
 API_HASH = os.environ.get("API_HASH", "da15b7e593c026a62ef52746e24fa76f")
-PHONE = os.environ.get("PHONE", "+918709934146")  # assistant account
+PHONE = os.environ.get("PHONE", "+18302505892")  # assistant account
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9141868308:AAFD-fhSKvlBF0w7IYI3g553n4Ci2KD6bhw")
 OWNER_ID = int(os.environ.get("OWNER_ID", "7692008537"))
 VIDEO_HEIGHT = 480  # 500 MB host: cap video at 360p
