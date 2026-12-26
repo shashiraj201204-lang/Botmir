@@ -20,9 +20,9 @@ import time
 API_ID = int(os.environ.get("API_ID", "32185221"))
 API_HASH = os.environ.get("API_HASH", "da15b7e593c026a62ef52746e24fa76f")
 PHONE = os.environ.get("PHONE", "+918709934146")  # assistant account
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9141868308:AAFJkWWzMCIlrw4V4PWz-hSutoRiOACcsfU")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9141868308:AAFD-fhSKvlBF0w7IYI3g553n4Ci2KD6bhw")
 OWNER_ID = int(os.environ.get("OWNER_ID", "7692008537"))
-VIDEO_HEIGHT = 360  # 500 MB host: cap video at 360p
+VIDEO_HEIGHT = 480  # 500 MB host: cap video at 360p
 VIDEO_FPS = int(os.environ.get("VIDEO_FPS", "24"))  # abhi bhi lag ho to 20 karo
 LOCAL_VIDEO_MAX = 15 * 60  # itne tak ki video pehle download hogi, phir bina buffer chalegi
 BRAND = "𝗫ɪʀᴜꜱ | 𝗠𝗿 𝗦ʜᴀꜱʜɪ"
